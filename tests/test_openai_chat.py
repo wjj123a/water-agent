@@ -7,6 +7,17 @@ from agent.loop import run_agent
 from providers.openai_chat import OpenAIChatModel
 
 
+ADD_DEFINITION = {
+    "name": "add",
+    "description": "Add two integers.",
+    "parameters": {
+        "type": "object",
+        "properties": {"left": {"type": "integer"}, "right": {"type": "integer"}},
+        "required": ["left", "right"],
+    },
+}
+
+
 def completion(text, finish_reason, tool_calls=None):
     choice = SimpleNamespace(
         message=SimpleNamespace(content=text, tool_calls=tool_calls),
@@ -22,7 +33,18 @@ def make_client(*responses):
 
 
 def text_chunk(text=None, finish_reason=None):
-    choice = SimpleNamespace(delta=SimpleNamespace(content=text), finish_reason=finish_reason)
+    choice = SimpleNamespace(delta=SimpleNamespace(content=text, tool_calls=None), finish_reason=finish_reason)
+    return SimpleNamespace(choices=[choice])
+
+
+def tool_chunk(index, arguments=None, *, call_id=None, name=None):
+    function = SimpleNamespace(name=name, arguments=arguments) if name is not None or arguments is not None else None
+    call = SimpleNamespace(
+        index=index,
+        id=call_id,
+        function=function,
+    )
+    choice = SimpleNamespace(delta=SimpleNamespace(content=None, tool_calls=[call]), finish_reason=None)
     return SimpleNamespace(choices=[choice])
 
 
@@ -76,15 +98,7 @@ class OpenAIChatModelTests(unittest.IsolatedAsyncioTestCase):
         })
 
     async def test_tool_call_round_trip_with_agent(self):
-        definition = {
-            "name": "add",
-            "description": "Add two integers.",
-            "parameters": {
-                "type": "object",
-                "properties": {"left": {"type": "integer"}, "right": {"type": "integer"}},
-                "required": ["left", "right"],
-            },
-        }
+        definition = ADD_DEFINITION
         wire_call = SimpleNamespace(
             id="call-add",
             type="function",
@@ -184,4 +198,95 @@ class OpenAIChatModelTests(unittest.IsolatedAsyncioTestCase):
             "role": "assistant",
             "content": [{"type": "text", "text": "The answer is"}],
             "stop_reason": "length",
+        })
+
+    async def test_streamed_tool_calls_merge_interleaved_arguments_and_round_trip(self):
+        first = stream_chunks(
+            text_chunk("Let me add."),
+            tool_chunk(0, '{"left":2', call_id="call-a", name="add"),
+            tool_chunk(1, '{"left":4', call_id="call-b", name="add"),
+            tool_chunk(1, ',"right":5}'),
+            tool_chunk(0, ',"right":3}'),
+            text_chunk(finish_reason="tool_calls"),
+        )
+        second = stream_chunks(text_chunk("The results are 5 and 9.", finish_reason="stop"))
+        client, create = make_client(first, second)
+        adapter = OpenAIChatModel(client, "test-model", tool_definitions=[ADD_DEFINITION], stream=True)
+        user = {"role": "user", "content": [{"type": "text", "text": "Add 2 + 3 and 4 + 5."}]}
+        executed = []
+
+        async def add(left, right):
+            executed.append((left, right))
+            return [{"type": "text", "text": str(left + right)}]
+
+        history = await run_agent([user], adapter, {"add": add})
+
+        self.assertEqual(executed, [(2, 3), (4, 5)])
+        self.assertEqual(create.await_count, 2)
+        first_request, second_request = [entry.kwargs for entry in create.await_args_list]
+        self.assertIs(first_request["stream"], True)
+        self.assertIs(second_request["stream"], True)
+        self.assertEqual(first_request["tools"], [{"type": "function", "function": ADD_DEFINITION}])
+
+        _, wire_assistant, first_result, second_result = second_request["messages"]
+        self.assertEqual(wire_assistant["content"], "Let me add.")
+        first_call, second_call = wire_assistant["tool_calls"]
+        self.assertEqual([first_call["id"], second_call["id"]], ["call-a", "call-b"])
+        self.assertEqual(json.loads(first_call["function"]["arguments"]), {"left": 2, "right": 3})
+        self.assertEqual(json.loads(second_call["function"]["arguments"]), {"left": 4, "right": 5})
+        self.assertEqual(first_result, {"role": "tool", "tool_call_id": "call-a", "content": "5"})
+        self.assertEqual(second_result, {"role": "tool", "tool_call_id": "call-b", "content": "9"})
+        self.assertEqual(history[1]["stop_reason"], "tool_use")
+        self.assertEqual(history[-1], {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "The results are 5 and 9."}],
+            "stop_reason": "stop",
+        })
+
+    async def test_truncated_streamed_tool_arguments_are_reported_without_execution(self):
+        first = stream_chunks(
+            tool_chunk(0, '{"left":2,', call_id="call-cut", name="add"),
+            text_chunk(finish_reason="length"),
+        )
+        second = stream_chunks(text_chunk("Please retry.", finish_reason="stop"))
+        client, create = make_client(first, second)
+        adapter = OpenAIChatModel(client, "test-model", tool_definitions=[ADD_DEFINITION], stream=True)
+        user = {"role": "user", "content": [{"type": "text", "text": "Add 2 + 3."}]}
+        add = AsyncMock()
+
+        history = await run_agent([user], adapter, {"add": add})
+
+        add.assert_not_awaited()
+        self.assertEqual(len(history), 4)
+        self.assertEqual(history[1]["stop_reason"], "length")
+        self.assertEqual(history[1]["content"], [
+            {"type": "tool_call", "id": "call-cut", "name": "add", "arguments": {}},
+        ])
+        result = history[2]
+        self.assertIs(result["is_error"], True)
+        self.assertEqual(result["tool_call_id"], "call-cut")
+        self.assertEqual(create.await_count, 2)
+        self.assertEqual(create.await_args_list[1].kwargs["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-cut", "content": result["content"][0]["text"],
+        })
+        self.assertEqual(history[-1]["content"], [{"type": "text", "text": "Please retry."}])
+
+    async def test_streamed_tool_call_can_receive_id_before_function(self):
+        stream = stream_chunks(
+            tool_chunk(0, call_id="call-add"),
+            tool_chunk(0, '{"left":2,"right":3}', name="add"),
+            text_chunk(finish_reason="tool_calls"),
+        )
+        client, _ = make_client(stream)
+        adapter = OpenAIChatModel(client, "test-model", tool_definitions=[ADD_DEFINITION], stream=True)
+        messages = [{"role": "user", "content": [{"type": "text", "text": "Add 2 + 3."}]}]
+
+        reply = await adapter(messages)
+
+        self.assertEqual(reply, {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_call", "id": "call-add", "name": "add", "arguments": {"left": 2, "right": 3}},
+            ],
+            "stop_reason": "tool_use",
         })
