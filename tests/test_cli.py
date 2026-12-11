@@ -307,9 +307,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
             self.assertEqual(len(requests), 3)
             first, second, third = requests
-            self.assertEqual(len(first["tools"]), 5)
             definitions = {tool["function"]["name"]: tool for tool in first["tools"]}
-            self.assertEqual(set(definitions), {"write", "read", "ls", "find", "grep"})
+            self.assertTrue({"write", "read", "ls", "find", "grep"}.issubset(definitions))
             self.assertEqual((workspace / path).read_bytes(), file_text.encode("utf-8"))
 
         write_tool = definitions["write"]
@@ -354,3 +353,50 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result["role"], "tool")
         self.assertEqual(result["tool_call_id"], "call-write")
         self.assertIn("notes", result["content"])
+
+    def test_edits_then_reads_file_in_one_cli_prompt(self):
+        path = "notes/hello.txt"
+        prompt = "把 notes/hello.txt 的状态改为完成，再读回内容。"
+        original = "状态：草稿\r\n说明：保留\r\n"
+        updated = "状态：完成\r\n说明：保留\r\n"
+        edits = [{"oldText": "状态：草稿", "newText": "状态：完成"}]
+        final_text = "文件已更新。"
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            target = workspace / path
+            target.parent.mkdir()
+            target.write_bytes(original.encode("utf-8"))
+
+            status, stdout, stderr, requests = run_cli_prompt(
+                workspace, prompt,
+                tool_response("edit", "call-edit", {"path": path, "edits": edits}),
+                tool_response("read", "call-read", {"path": path}),
+                text_response(final_text),
+            )
+
+            self.assertEqual(target.read_bytes(), updated.encode("utf-8"))
+
+        self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
+        self.assertEqual(len(requests), 3)
+        first, second, third = requests
+        definitions = {tool["function"]["name"]: tool for tool in first["tools"]}
+        self.assertIn("edit", definitions)
+        definition = definitions["edit"]
+        self.assertEqual(definition["type"], "function")
+        parameters = definition["function"]["parameters"]
+        self.assertCountEqual(parameters["required"], ["path", "edits"])
+        self.assertEqual(parameters["properties"]["path"]["type"], "string")
+        edits_schema = parameters["properties"]["edits"]
+        self.assertEqual(edits_schema["type"], "array")
+        self.assertEqual(edits_schema["minItems"], 1)
+        self.assertCountEqual(edits_schema["items"]["required"], ["oldText", "newText"])
+        self.assertEqual(second["tools"], first["tools"])
+        self.assertEqual(third["tools"], first["tools"])
+
+        self.assertEqual(second["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-edit", "content": f"Successfully replaced 1 block(s) in {path}.",
+        })
+        self.assertEqual(third["messages"][:3], second["messages"])
+        self.assertEqual(third["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-read", "content": updated.replace("\r\n", "\n"),
+        })
