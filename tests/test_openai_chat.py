@@ -18,12 +18,12 @@ ADD_DEFINITION = {
 }
 
 
-def completion(text, finish_reason, tool_calls=None):
+def completion(text, finish_reason, tool_calls=None, *, usage=None):
     choice = SimpleNamespace(
         message=SimpleNamespace(content=text, tool_calls=tool_calls),
         finish_reason=finish_reason,
     )
-    return SimpleNamespace(choices=[choice])
+    return SimpleNamespace(choices=[choice], usage=usage)
 
 
 def make_client(*responses):
@@ -175,6 +175,7 @@ class OpenAIChatModelTests(unittest.IsolatedAsyncioTestCase):
             model="test-model",
             messages=[{"role": "user", "content": "Say hello."}],
             stream=True,
+            stream_options={"include_usage": True},
         )
         self.assertEqual(history, [*messages, {
             "role": "assistant",
@@ -290,3 +291,76 @@ class OpenAIChatModelTests(unittest.IsolatedAsyncioTestCase):
             ],
             "stop_reason": "tool_use",
         })
+
+    async def test_records_non_streaming_usage_on_assistant_message(self):
+        usage = SimpleNamespace(prompt_tokens=12, completion_tokens=3, total_tokens=15)
+        client, _ = make_client(completion("Hello!", "stop", usage=usage))
+        adapter = OpenAIChatModel(client, "test-model")
+        user = {"role": "user", "content": [{"type": "text", "text": "Say hello."}]}
+
+        history = await run_agent([user], adapter, {})
+
+        self.assertEqual(history, [user, {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Hello!"}],
+            "stop_reason": "stop",
+            "usage": {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+        }])
+
+    async def test_collects_usage_from_stream_chunk_without_choices(self):
+        usage = SimpleNamespace(prompt_tokens=20, completion_tokens=5, total_tokens=25)
+        stream = stream_chunks(
+            text_chunk("The answer"),
+            text_chunk(" is 5.", finish_reason="stop"),
+            SimpleNamespace(choices=[], usage=usage),
+        )
+        client, create = make_client(stream)
+        adapter = OpenAIChatModel(client, "test-model", stream=True)
+        messages = [{"role": "user", "content": [{"type": "text", "text": "What is 2 + 3?"}]}]
+
+        reply = await adapter(messages)
+
+        self.assertEqual(reply, {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "The answer is 5."}],
+            "stop_reason": "stop",
+            "usage": {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25},
+        })
+        self.assertEqual(create.await_args.kwargs["stream_options"], {"include_usage": True})
+
+    async def test_request_failure_returns_terminal_assistant_message(self):
+        client, create = make_client(ConnectionError("connection refused"))
+        adapter = OpenAIChatModel(client, "test-model")
+        user = {"role": "user", "content": [{"type": "text", "text": "Say hello."}]}
+
+        history = await run_agent([user], adapter, {})
+
+        self.assertEqual(create.await_count, 1)
+        self.assertEqual(history, [user, {
+            "role": "assistant",
+            "content": [],
+            "stop_reason": "error",
+            "error_message": "connection refused",
+        }])
+
+    async def test_interrupted_stream_returns_partial_text_and_error(self):
+        async def interrupted_stream():
+            yield text_chunk("Let me add")
+            yield tool_chunk(0, '{"left":2,', call_id="call-cut", name="add")
+            raise ConnectionError("stream disconnected")
+
+        client, create = make_client(interrupted_stream())
+        adapter = OpenAIChatModel(client, "test-model", tool_definitions=[ADD_DEFINITION], stream=True)
+        user = {"role": "user", "content": [{"type": "text", "text": "Add 2 + 3."}]}
+        add = AsyncMock()
+
+        history = await run_agent([user], adapter, {"add": add})
+
+        add.assert_not_awaited()
+        self.assertEqual(create.await_count, 1)
+        self.assertEqual(history, [user, {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Let me add"}],
+            "stop_reason": "error",
+            "error_message": "stream disconnected",
+        }])
