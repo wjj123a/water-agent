@@ -1,0 +1,26 @@
+from copy import deepcopy
+from pathlib import Path
+
+from tools.find import FIND_TOOL_DEFINITION, create_find_tool
+from tools.grep import GREP_TOOL_DEFINITION, create_grep_tool
+from tools.ls import LS_TOOL_DEFINITION, create_ls_tool
+from tools.read import READ_TOOL_DEFINITION, create_read_tool
+
+
+_WORKSPACE_TOOLS = (
+    (READ_TOOL_DEFINITION, create_read_tool),
+    (LS_TOOL_DEFINITION, create_ls_tool),
+    (FIND_TOOL_DEFINITION, create_find_tool),
+    (GREP_TOOL_DEFINITION, create_grep_tool),
+)
+
+
+def create_workspace_tools(cwd: str | Path):
+    tools = {}
+    tool_definitions = []
+
+    for definition, factory in _WORKSPACE_TOOLS:
+        tools[definition["name"]] = factory(cwd)
+        tool_definitions.append(deepcopy(definition))
+
+    return tools, tool_definitions

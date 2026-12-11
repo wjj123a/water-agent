@@ -199,9 +199,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
         self.assertEqual(len(requests), 3)
         first, second, third = requests
-        self.assertEqual(len(first["tools"]), 3)
         definitions = {tool["function"]["name"]: tool for tool in first["tools"]}
-        self.assertEqual(set(definitions), {"find", "ls", "read"})
+        self.assertTrue({"find", "ls", "read"}.issubset(definitions))
         find_tool = definitions["find"]
         self.assertEqual(find_tool["type"], "function")
         self.assertTrue(find_tool["function"]["description"])
@@ -235,3 +234,60 @@ class CliTests(unittest.TestCase):
         self.assertEqual(requests[1]["messages"][-1], {
             "role": "tool", "tool_call_id": "call-find", "content": "No files found matching pattern",
         })
+
+    def test_searches_contents_then_reads_matching_file_in_one_cli_prompt(self):
+        prompt = "搜索 docs 中的 TODO 并读取匹配文件。"
+        file_text = "配置指南\nTODO12 补充启动步骤\n"
+        final_text = "已找到并读取含 TODO 的文件。"
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            guides = workspace / "docs" / "guides"
+            guides.mkdir(parents=True)
+            (guides / "setup.md").write_text(file_text, encoding="utf-8")
+            status, stdout, stderr, requests = run_cli_prompt(
+                workspace, prompt,
+                tool_response("grep", "call-grep", {"pattern": "TODO[0-9]+", "path": "docs"}),
+                tool_response("read", "call-read", {"path": "docs/guides/setup.md"}),
+                text_response(final_text),
+            )
+
+        self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
+        self.assertEqual(len(requests), 3)
+        first, second, third = requests
+        self.assertEqual(len(first["tools"]), 4)
+        definitions = {tool["function"]["name"]: tool for tool in first["tools"]}
+        self.assertEqual(set(definitions), {"grep", "find", "ls", "read"})
+        grep_tool = definitions["grep"]
+        self.assertEqual(grep_tool["type"], "function")
+        self.assertTrue(grep_tool["function"]["description"])
+        parameters = grep_tool["function"]["parameters"]
+        self.assertEqual(parameters["type"], "object")
+        self.assertEqual(parameters["required"], ["pattern"])
+        self.assertEqual(parameters["properties"]["pattern"]["type"], "string")
+        self.assertEqual(parameters["properties"]["path"]["type"], "string")
+        self.assertEqual(second["tools"], first["tools"])
+        self.assertEqual(third["tools"], first["tools"])
+
+        self.assertEqual(second["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-grep", "content": "guides/setup.md:2: TODO12 补充启动步骤",
+        })
+        self.assertEqual(third["messages"][:3], second["messages"])
+        self.assertEqual(third["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-read", "content": file_text,
+        })
+
+    def test_sends_invalid_grep_pattern_error_to_cli_model(self):
+        final_text = "正则表达式有误。"
+        with TemporaryDirectory() as directory:
+            status, stdout, stderr, requests = run_cli_prompt(
+                Path(directory), "按模式 [ 搜索。",
+                tool_response("grep", "call-grep", {"pattern": "["}),
+                text_response(final_text),
+            )
+
+        self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
+        self.assertEqual(len(requests), 2)
+        result = requests[1]["messages"][-1]
+        self.assertEqual(result["role"], "tool")
+        self.assertEqual(result["tool_call_id"], "call-grep")
+        self.assertIn("unterminated character set", result["content"])

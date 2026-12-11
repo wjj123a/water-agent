@@ -2,6 +2,20 @@ import asyncio
 from pathlib import Path
 
 
+FIND_TOOL_DEFINITION = {
+    "name": "find",
+    "description": "按模式查找文件，返回相对于搜索目录的路径。",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string"},
+            "path": {"type": "string"},
+        },
+        "required": ["pattern"],
+    },
+}
+
+
 def create_find_tool(cwd):
     workspace = Path(cwd)
 

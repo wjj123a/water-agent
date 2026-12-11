@@ -1,6 +1,16 @@
 import asyncio
 from pathlib import Path
 
+READ_TOOL_DEFINITION = {
+    "name": "read",
+    "description": "读取 UTF-8 文本文件。",
+    "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    },
+}
+
 
 def create_read_tool(cwd):
     workspace = Path(cwd)
@@ -14,4 +24,5 @@ def create_read_tool(cwd):
                 "text": text,
             }
         ]
+
     return read

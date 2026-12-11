@@ -2,6 +2,16 @@ import asyncio
 from pathlib import Path
 
 
+LS_TOOL_DEFINITION = {
+    "name": "ls",
+    "description": "列出目录内容。",
+    "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+    },
+}
+
+
 def create_ls_tool(cwd: str | Path):
     workspace = Path(cwd)
 
