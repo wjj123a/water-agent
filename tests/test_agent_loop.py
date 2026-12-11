@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from collections import deque
 from copy import deepcopy
@@ -65,6 +66,39 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(history, [user, assistant, result, final])
         self.assertEqual(initial_history, [user])
 
+    async def test_reports_missing_tool_arguments(self):
+        await self.assert_failed_divide_is_reported({"left": 6}, "right")
+
+    async def test_reports_tool_execution_failure(self):
+        await self.assert_failed_divide_is_reported({"left": 6, "right": 0}, "division by zero")
+
+    async def assert_failed_divide_is_reported(self, arguments, expected_reason):
+        async def divide(left, right):
+            return [{"type": "text", "text": str(left / right)}]
+
+        user = {"role": "user", "content": [{"type": "text", "text": "Please divide."}]}
+        assistant = {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_call", "id": "call-3", "name": "divide", "arguments": arguments},
+            ],
+        }
+        final = {"role": "assistant", "content": [{"type": "text", "text": "I could not divide."}]}
+        model = ScriptedModel(assistant, final)
+
+        history = await run_agent([user], model, {"divide": divide})
+
+        self.assertEqual(len(history), 4)
+        result = history[2]
+        self.assertEqual(result["role"], "tool_result")
+        self.assertEqual(result["tool_call_id"], "call-3")
+        self.assertEqual(result["tool_name"], "divide")
+        self.assertIs(result["is_error"], True)
+        self.assertEqual(result["content"][0]["type"], "text")
+        self.assertIn(expected_reason, result["content"][0]["text"])
+        self.assertEqual(model.requests, [[user], [user, assistant, result]])
+        self.assertEqual(history, [user, assistant, result, final])
+
     async def test_sends_an_error_result_for_an_unregistered_tool(self):
         user = {"role": "user", "content": [{"type": "text", "text": "Check the file."}]}
         assistant = {
@@ -93,3 +127,187 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["content"][0]["text"].strip())
         self.assertEqual(model.requests, [[user], [user, assistant, result]])
         self.assertEqual(history, [user, assistant, result, final])
+
+    async def test_runs_multiple_tool_calls_sequentially_by_default(self):
+        events = []
+
+        async def echo(value):
+            events.append(("start", value))
+            await asyncio.sleep(0)
+            events.append(("finish", value))
+            return [{"type": "text", "text": value}]
+
+        await self.assert_tool_batch_reaches_model(echo)
+
+        self.assertEqual(events, [
+            ("start", "first"), ("finish", "first"),
+            ("start", "second"), ("finish", "second"),
+        ])
+
+    async def test_runs_tools_in_parallel_and_reports_results_in_call_order(self):
+        second_finished = asyncio.Event()
+        completed = []
+
+        async def echo(value):
+            if value == "first":
+                await second_finished.wait()
+            completed.append(value)
+            if value == "second":
+                second_finished.set()
+            return [{"type": "text", "text": value}]
+
+        await self.assert_tool_batch_reaches_model(echo, tool_execution="parallel")
+
+        self.assertEqual(completed, ["second", "first"])
+
+    async def test_reports_truncated_tool_calls_without_executing_them(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "Echo both values."}]}
+        assistant = {
+            "role": "assistant",
+            "stop_reason": "length",
+            "content": [
+                {"type": "tool_call", "id": "call-a", "name": "echo", "arguments": {"value": "first"}},
+                {"type": "tool_call", "id": "call-b", "name": "echo", "arguments": {"value": "second"}},
+            ],
+        }
+        final = {"role": "assistant", "content": [{"type": "text", "text": "Please retry."}]}
+        executed = []
+
+        async def echo(value):
+            executed.append(value)
+            return [{"type": "text", "text": value}]
+
+        for mode in ("sequential", "parallel"):
+            with self.subTest(tool_execution=mode):
+                executed.clear()
+                model = ScriptedModel(assistant, final)
+                history = await run_agent([user], model, {"echo": echo}, tool_execution=mode)
+
+                self.assertEqual(executed, [])
+                self.assertEqual(len(history), 5)
+                results = history[2:4]
+                self.assertEqual([result["tool_call_id"] for result in results], ["call-a", "call-b"])
+                for result in results:
+                    self.assertEqual(result["role"], "tool_result")
+                    self.assertEqual(result["tool_name"], "echo")
+                    self.assertIs(result["is_error"], True)
+                    self.assertEqual(result["content"][0]["type"], "text")
+                    self.assertTrue(result["content"][0]["text"].strip())
+                self.assertEqual(model.requests, [[user], [user, assistant, *results]])
+                self.assertEqual(history, [user, assistant, *results, final])
+
+    async def test_stops_after_a_model_error_or_abort(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "Echo the value."}]}
+        call = {"type": "tool_call", "id": "call-stop", "name": "echo", "arguments": {"value": "hello"}}
+        executed = []
+
+        async def echo(value):
+            executed.append(value)
+            return [{"type": "text", "text": value}]
+
+        for reason in ("error", "aborted"):
+            with self.subTest(stop_reason=reason):
+                executed.clear()
+                assistant = {"role": "assistant", "stop_reason": reason, "content": [call]}
+                extra_reply = {"role": "assistant", "content": [{"type": "text", "text": "Extra reply."}]}
+                model = ScriptedModel(assistant, extra_reply)
+
+                history = await run_agent([user], model, {"echo": echo})
+
+                self.assertEqual(executed, [])
+                self.assertEqual(model.requests, [[user]])
+                self.assertEqual(history, [user, assistant])
+
+    async def test_cancelling_the_run_stops_the_model_request(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "Hello"}]}
+        started = asyncio.Event()
+        release = asyncio.Event()
+        stopped = asyncio.Event()
+        requests = []
+
+        async def model(messages):
+            requests.append(list(messages))
+            started.set()
+            try:
+                await release.wait()
+                return {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
+            finally:
+                stopped.set()
+
+        await self.assert_run_can_be_cancelled(run_agent([user], model, {}), started, release)
+
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(requests, [[user]])
+
+    async def test_cancelling_the_run_stops_active_tools(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "Wait for both values."}]}
+        calls = [
+            {"type": "tool_call", "id": "call-a", "name": "wait", "arguments": {"value": "first"}},
+            {"type": "tool_call", "id": "call-b", "name": "wait", "arguments": {"value": "second"}},
+        ]
+        assistant = {"role": "assistant", "content": calls}
+
+        for mode, expected in (("sequential", ["first"]), ("parallel", ["first", "second"])):
+            with self.subTest(tool_execution=mode):
+                started = asyncio.Event()
+                release = asyncio.Event()
+                running = []
+                stopped = []
+
+                async def wait(value):
+                    running.append(value)
+                    if len(running) == len(expected):
+                        started.set()
+                    try:
+                        await release.wait()
+                        return [{"type": "text", "text": value}]
+                    finally:
+                        stopped.append(value)
+
+                model = ScriptedModel(assistant)
+                execution = run_agent([user], model, {"wait": wait}, tool_execution=mode)
+                await self.assert_run_can_be_cancelled(execution, started, release)
+
+                self.assertCountEqual(running, expected)
+                self.assertCountEqual(stopped, expected)
+                self.assertEqual(model.requests, [[user]])
+
+    async def assert_run_can_be_cancelled(self, execution, started, release):
+        task = asyncio.create_task(execution)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=2)
+            self.assertIn(task, done, "Agent did not stop after cancellation")
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def assert_tool_batch_reaches_model(self, echo, **options):
+        user = {"role": "user", "content": [{"type": "text", "text": "Echo both values."}]}
+        calls = [
+            {"type": "tool_call", "id": "call-a", "name": "echo", "arguments": {"value": "first"}},
+            {"type": "tool_call", "id": "call-b", "name": "echo", "arguments": {"value": "second"}},
+        ]
+        assistant = {"role": "assistant", "content": calls}
+        final = {"role": "assistant", "content": [{"type": "text", "text": "Both values echoed."}]}
+        model = ScriptedModel(assistant, final)
+
+        history = await asyncio.wait_for(run_agent([user], model, {"echo": echo}, **options), timeout=2)
+
+        results = [
+            {
+                "role": "tool_result",
+                "tool_call_id": call["id"],
+                "tool_name": "echo",
+                "content": [{"type": "text", "text": call["arguments"]["value"]}],
+                "is_error": False,
+            }
+            for call in calls
+        ]
+        self.assertEqual(model.requests, [[user], [user, assistant, *results]])
+        self.assertEqual(history, [user, assistant, *results, final])
