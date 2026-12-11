@@ -254,9 +254,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
         self.assertEqual(len(requests), 3)
         first, second, third = requests
-        self.assertEqual(len(first["tools"]), 4)
         definitions = {tool["function"]["name"]: tool for tool in first["tools"]}
-        self.assertEqual(set(definitions), {"grep", "find", "ls", "read"})
+        self.assertTrue({"grep", "find", "ls", "read"}.issubset(definitions))
         grep_tool = definitions["grep"]
         self.assertEqual(grep_tool["type"], "function")
         self.assertTrue(grep_tool["function"]["description"])
@@ -291,3 +290,67 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result["role"], "tool")
         self.assertEqual(result["tool_call_id"], "call-grep")
         self.assertIn("unterminated character set", result["content"])
+
+    def test_writes_then_reads_utf8_file_in_one_cli_prompt(self):
+        prompt = "创建 notes/hello.txt 并读回内容。"
+        path = "notes/hello.txt"
+        file_text = "你好\n"
+        final_text = "写入成功，读回的内容是你好。"
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            status, stdout, stderr, requests = run_cli_prompt(
+                workspace, prompt,
+                tool_response("write", "call-write", {"path": path, "content": file_text}),
+                tool_response("read", "call-read", {"path": path}),
+                text_response(final_text),
+            )
+            self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
+            self.assertEqual(len(requests), 3)
+            first, second, third = requests
+            self.assertEqual(len(first["tools"]), 5)
+            definitions = {tool["function"]["name"]: tool for tool in first["tools"]}
+            self.assertEqual(set(definitions), {"write", "read", "ls", "find", "grep"})
+            self.assertEqual((workspace / path).read_bytes(), file_text.encode("utf-8"))
+
+        write_tool = definitions["write"]
+        self.assertEqual(write_tool["type"], "function")
+        self.assertTrue(write_tool["function"]["description"])
+        parameters = write_tool["function"]["parameters"]
+        self.assertEqual(parameters["type"], "object")
+        self.assertCountEqual(parameters["required"], ["path", "content"])
+        self.assertEqual(parameters["properties"]["path"]["type"], "string")
+        self.assertEqual(parameters["properties"]["content"]["type"], "string")
+        self.assertEqual(second["tools"], first["tools"])
+        self.assertEqual(third["tools"], first["tools"])
+
+        self.assertEqual(second["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-write", "content": f"Successfully wrote to {path}",
+        })
+        self.assertEqual(third["messages"][:3], second["messages"])
+        self.assertEqual(third["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-read", "content": file_text,
+        })
+
+    def test_reports_write_error_when_cli_targets_a_directory(self):
+        final_text = "目标路径是目录，写入失败。"
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            notes = workspace / "notes"
+            notes.mkdir()
+            keep_file = notes / "keep.txt"
+            keep_file.write_bytes(b"keep this file")
+
+            status, stdout, stderr, requests = run_cli_prompt(
+                workspace, "把文本写入 notes。",
+                tool_response("write", "call-write", {"path": "notes", "content": "新内容"}),
+                text_response(final_text),
+            )
+
+            self.assertEqual(keep_file.read_bytes(), b"keep this file")
+
+        self.assertEqual((status, stdout, stderr), (0, final_text + "\n", ""))
+        self.assertEqual(len(requests), 2)
+        result = requests[1]["messages"][-1]
+        self.assertEqual(result["role"], "tool")
+        self.assertEqual(result["tool_call_id"], "call-write")
+        self.assertIn("notes", result["content"])

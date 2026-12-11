@@ -5,6 +5,7 @@ from tools.find import FIND_TOOL_DEFINITION, create_find_tool
 from tools.grep import GREP_TOOL_DEFINITION, create_grep_tool
 from tools.ls import LS_TOOL_DEFINITION, create_ls_tool
 from tools.read import READ_TOOL_DEFINITION, create_read_tool
+from tools.write import WRITE_TOOL_DEFINITION, create_write_tool
 
 
 _WORKSPACE_TOOLS = (
@@ -12,6 +13,7 @@ _WORKSPACE_TOOLS = (
     (LS_TOOL_DEFINITION, create_ls_tool),
     (FIND_TOOL_DEFINITION, create_find_tool),
     (GREP_TOOL_DEFINITION, create_grep_tool),
+    (WRITE_TOOL_DEFINITION, create_write_tool),
 )
 
 
