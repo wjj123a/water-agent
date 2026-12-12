@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tools.find import create_find_tool
-from tools.grep import create_grep_tool
+from water_agent.tools.find import create_find_tool
+from water_agent.tools.grep import create_grep_tool
 
 
 class SearchLimitTests(unittest.IsolatedAsyncioTestCase):

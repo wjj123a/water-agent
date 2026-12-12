@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from app import run_prompt
-from main import main
+from water_agent.app import run_prompt
+from water_agent.cli import main
 
 
 def make_client_factory(create):
@@ -99,7 +99,7 @@ class CliToolSelectionTests(unittest.TestCase):
         })
 
     def test_cli_passes_a_list_of_complete_names_to_run_prompt(self):
-        with TemporaryDirectory() as directory, patch("main.run_prompt", wraps=run_prompt) as run:
+        with TemporaryDirectory() as directory, patch("water_agent.cli.run_prompt", wraps=run_prompt) as run:
             run_cli_prompt(
                 directory, "读取文件", text_response("完成"), options=("--tools", "read, ls,grep"),
             )
@@ -636,7 +636,7 @@ class SearchLimitCliTests(unittest.TestCase):
 
 class BashCliTests(unittest.TestCase):
     def test_bash_only_returns_success_and_failure_by_call_id(self):
-        from tools.bash import resolve_bash_path
+        from water_agent.tools.bash import resolve_bash_path
 
         try:
             resolve_bash_path()

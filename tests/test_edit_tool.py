@@ -4,8 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from agent.loop import run_agent
-from tools.edit import create_edit_tool
+from water_agent.agent.loop import run_agent
+from water_agent.tools.edit import create_edit_tool
 
 
 async def run_edit_call(cwd, arguments):

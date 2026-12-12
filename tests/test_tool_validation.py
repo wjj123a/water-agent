@@ -1,10 +1,10 @@
 import unittest
 
-from tools.edit import EDIT_TOOL_DEFINITION
-from tools.ls import LS_TOOL_DEFINITION
-from tools.powershell import POWERSHELL_TOOL_DEFINITION
-from tools.validation import validate_tool_arguments
-from tools.write import WRITE_TOOL_DEFINITION
+from water_agent.tools.edit import EDIT_TOOL_DEFINITION
+from water_agent.tools.ls import LS_TOOL_DEFINITION
+from water_agent.tools.powershell import POWERSHELL_TOOL_DEFINITION
+from water_agent.tools.validation import validate_tool_arguments
+from water_agent.tools.write import WRITE_TOOL_DEFINITION
 
 
 class ToolValidationTests(unittest.TestCase):

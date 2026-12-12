@@ -1,8 +1,8 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from agent.loop import run_agent
-from providers.model_registry import ModelRegistry
+from water_agent.agent.loop import run_agent
+from water_agent.providers.model_registry import ModelRegistry
 
 
 class ModelRegistryTests(unittest.IsolatedAsyncioTestCase):

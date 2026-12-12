@@ -3,8 +3,8 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agent.loop import run_agent
-from tools.grep import create_grep_tool
+from water_agent.agent.loop import run_agent
+from water_agent.tools.grep import create_grep_tool
 
 
 async def run_grep_call(cwd, arguments):

@@ -2,7 +2,7 @@ import os
 import unittest
 from unittest.mock import Mock, patch
 
-from providers.openai_client import create_openai_client
+from water_agent.providers.openai_client import create_openai_client
 
 
 class OpenAIClientTests(unittest.TestCase):

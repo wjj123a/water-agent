@@ -1,6 +1,6 @@
 import unittest
 
-from tools.output_tail import OutputTail
+from water_agent.tools.output_tail import OutputTail
 
 
 class OutputTailTests(unittest.TestCase):

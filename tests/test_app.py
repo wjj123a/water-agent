@@ -7,8 +7,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from app import run_prompt
-from resources import render_project_context
+from water_agent.app import run_prompt
+from water_agent.resources import render_project_context
 
 
 def make_client(create):
@@ -111,7 +111,7 @@ class RunPromptImageTests(unittest.IsolatedAsyncioTestCase):
         model = AsyncMock(return_value={
             "role": "assistant", "content": [{"type": "text", "text": "完成"}], "stop_reason": "stop",
         })
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}), patch("app.OpenAIChatModel", return_value=model):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}), patch("water_agent.app.OpenAIChatModel", return_value=model):
             history = await run_prompt(
                 "看图", "test-model", client_factory=Mock(return_value=client),
                 system_prompt="简短回答", images=images,

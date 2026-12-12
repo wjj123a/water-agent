@@ -3,9 +3,9 @@ import unittest
 from collections import deque
 from copy import deepcopy
 
-from agent.loop import run_agent
-from tools.edit import EDIT_TOOL_DEFINITION
-from tools.write import WRITE_TOOL_DEFINITION
+from water_agent.agent.loop import run_agent
+from water_agent.tools.edit import EDIT_TOOL_DEFINITION
+from water_agent.tools.write import WRITE_TOOL_DEFINITION
 
 
 class ScriptedModel:

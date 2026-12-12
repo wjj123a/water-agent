@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from tools.bash import resolve_bash_path
+from water_agent.tools.bash import resolve_bash_path
 
 
 class BashPathTests(unittest.TestCase):

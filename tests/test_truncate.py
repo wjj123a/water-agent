@@ -1,6 +1,6 @@
 import unittest
 
-from tools.truncate import HeadResult, truncate_head
+from water_agent.tools.truncate import HeadResult, truncate_head
 
 
 class TruncateHeadTests(unittest.TestCase):

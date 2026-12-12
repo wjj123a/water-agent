@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from resources import (
+from water_agent.resources import (
     build_initial_prompt,
     build_system_prompt,
     load_context_file,
@@ -94,7 +94,7 @@ class ProjectContextTests(unittest.TestCase):
                 return load_context_file(directory)
             return None
 
-        self.enterContext(patch("resources.load_context_file", side_effect=read_in_workspace))
+        self.enterContext(patch("water_agent.resources.load_context_file", side_effect=read_in_workspace))
 
     def test_global_then_ancestors_then_current_directory(self):
         (self.user / "AGENTS.md").write_text("全局规范", encoding="utf-8")

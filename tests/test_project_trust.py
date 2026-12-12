@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from config import load_settings, load_trust_file, resolve_project_trust
+from water_agent.config import load_settings, load_trust_file, resolve_project_trust
 
 
 class TrustFileTests(unittest.TestCase):

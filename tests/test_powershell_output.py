@@ -6,8 +6,8 @@ from shutil import which
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools import powershell, shell
-from tools.output_accumulator import OutputResult
+from water_agent.tools import powershell, shell
+from water_agent.tools.output_accumulator import OutputResult
 
 
 class ShellStreamTests(unittest.IsolatedAsyncioTestCase):

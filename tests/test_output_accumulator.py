@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tools.output_accumulator import OutputAccumulator
+from water_agent.tools.output_accumulator import OutputAccumulator
 
 
 class OutputAccumulatorTests(unittest.TestCase):

@@ -8,9 +8,9 @@ from shutil import which
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from agent.loop import run_agent
-from tools import shell
-from tools.powershell import POWERSHELL_TOOL_DEFINITION, create_powershell_tool
+from water_agent.agent.loop import run_agent
+from water_agent.tools import shell
+from water_agent.tools.powershell import POWERSHELL_TOOL_DEFINITION, create_powershell_tool
 
 
 async def run_powershell_call(cwd, command, *, requests=None, **options):

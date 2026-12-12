@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from tools.registry import create_workspace_tools
+from water_agent.tools.registry import create_workspace_tools
 
 
 class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):

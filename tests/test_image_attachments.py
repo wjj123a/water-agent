@@ -7,7 +7,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from image_attachments import build_image_block, detect_image_mime_type
+from water_agent.image_attachments import build_image_block, detect_image_mime_type
 
 
 def png_chunk(kind: bytes, payload: bytes) -> bytes:

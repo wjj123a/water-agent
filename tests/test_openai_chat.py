@@ -3,8 +3,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from agent.loop import run_agent
-from providers.openai_chat import OpenAIChatModel
+from water_agent.agent.loop import run_agent
+from water_agent.providers.openai_chat import OpenAIChatModel
 
 
 ADD_DEFINITION = {

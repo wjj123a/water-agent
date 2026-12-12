@@ -5,8 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from config import load_settings, load_settings_file, merge_settings
-from tools.registry import create_workspace_tools
+from water_agent.config import load_settings, load_settings_file, merge_settings
+from water_agent.tools.registry import create_workspace_tools
 
 
 class MergeSettingsTests(unittest.TestCase):

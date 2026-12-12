@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tools.bash import create_bash_tool, resolve_bash_path
-from tools.registry import create_workspace_tools
+from water_agent.tools.bash import create_bash_tool, resolve_bash_path
+from water_agent.tools.registry import create_workspace_tools
 
 
 class BashParameterTests(unittest.IsolatedAsyncioTestCase):
@@ -15,9 +15,9 @@ class BashParameterTests(unittest.IsolatedAsyncioTestCase):
         command = "printf 'hello world'\nprintf note >&2"
         with (
             tempfile.TemporaryDirectory() as cwd,
-            patch("tools.bash.sys") as platform,
-            patch("tools.bash.resolve_bash_path", return_value=Path("/bin/bash")),
-            patch("tools.bash.run_shell") as run,
+            patch("water_agent.tools.bash.sys") as platform,
+            patch("water_agent.tools.bash.resolve_bash_path", return_value=Path("/bin/bash")),
+            patch("water_agent.tools.bash.run_shell") as run,
         ):
             platform.platform = "linux"
             await create_bash_tool(cwd)(command, timeout=3)
@@ -30,8 +30,8 @@ class BashParameterTests(unittest.IsolatedAsyncioTestCase):
     async def test_legacy_wsl_receives_utf8_script_on_stdin(self):
         launcher = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32/bash.exe"
         command = "printf '你好'\nprintf note >&2"
-        with tempfile.TemporaryDirectory() as cwd, patch("tools.bash.run_shell") as run:
-            with patch("tools.bash.resolve_bash_path", return_value=launcher):
+        with tempfile.TemporaryDirectory() as cwd, patch("water_agent.tools.bash.run_shell") as run:
+            with patch("water_agent.tools.bash.resolve_bash_path", return_value=launcher):
                 await create_bash_tool(cwd)(command)
             run.assert_awaited_once_with(
                 [str(launcher), "-s"], cwd=Path(cwd), timeout=None, env=None, input_data=command.encode(),
@@ -39,7 +39,7 @@ class BashParameterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_registration_is_lazy_and_missing_bash_is_reported_on_use(self):
         with tempfile.TemporaryDirectory() as cwd, patch(
-            "tools.bash.resolve_bash_path", side_effect=FileNotFoundError("no bash")
+            "water_agent.tools.bash.resolve_bash_path", side_effect=FileNotFoundError("no bash")
         ) as resolve:
             tools, definitions = create_workspace_tools(cwd, ["bash"])
             self.assertEqual(list(tools), ["bash"])
@@ -95,7 +95,7 @@ class BashToolTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Suspended process startup")
     async def test_failed_resume_does_not_start_the_command(self):
-        with patch("tools.shell.resume_shell", side_effect=OSError("resume failed")):
+        with patch("water_agent.tools.shell.resume_shell", side_effect=OSError("resume failed")):
             async with asyncio.timeout(5):
                 with self.assertRaisesRegex(OSError, "resume failed"):
                     await self.bash("echo unexpected > ran")

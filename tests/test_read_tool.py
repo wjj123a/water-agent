@@ -3,8 +3,8 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agent.loop import run_agent
-from tools.read import create_read_tool
+from water_agent.agent.loop import run_agent
+from water_agent.tools.read import create_read_tool
 
 
 async def run_read_call(cwd, path):

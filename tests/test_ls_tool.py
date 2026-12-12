@@ -4,8 +4,8 @@ from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agent.loop import run_agent
-from tools.ls import create_ls_tool
+from water_agent.agent.loop import run_agent
+from water_agent.tools.ls import create_ls_tool
 
 
 async def run_ls_call(cwd, path):
