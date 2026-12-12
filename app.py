@@ -19,6 +19,6 @@ async def run_prompt(prompt, model_name, *, client_factory, base_url=None, cwd: 
             "role": "user",
             "content": [{"type": "text", "text": prompt}],
         }
-        return await run_agent([user], model, tools)
+        return await run_agent([user], model, tools,tool_definitions=tool_definitions)
     finally:
         await client.close()

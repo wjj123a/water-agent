@@ -1,16 +1,24 @@
 import asyncio
 import copy
 
+from tools.validation import validate_tool_arguments
 
-async def execute_tool_call(call, tools):
+
+async def execute_tool_call(call, tools, definitions_by_name):
     name = call["name"]
     tool = tools.get(name)
     if tool is None:
         content = [{"type": "text", "text": f"工具{name}未注册"}]
         is_error = True
     else:
+
         try:
-            content = await tool(**call["arguments"])
+            arguments = call["arguments"]
+            definition = definitions_by_name.get(name)
+            if definition is not None:
+                arguments = validate_tool_arguments(definition, arguments)
+
+            content = await tool(**arguments)
             is_error = False
         except Exception as e:
             is_error = True
@@ -24,9 +32,12 @@ async def execute_tool_call(call, tools):
     }
 
 
-async def run_agent(messages, model, tools, *, tool_execution="sequential"):
+async def run_agent(messages, model, tools, *, tool_execution="sequential", tool_definitions=None):
     history = copy.deepcopy(messages)
-
+    definitions_by_name = {
+        definition["name"]: definition
+        for definition in (tool_definitions or [])
+    }
     while True:
         reply = await model(history)
         history.append(reply)
@@ -48,10 +59,13 @@ async def run_agent(messages, model, tools, *, tool_execution="sequential"):
         elif tool_execution == "sequential":
             results = []
             for call in calls:
-                result = await execute_tool_call(call, tools)
+                result = await execute_tool_call(call, tools, definitions_by_name)
                 results.append(result)
         elif tool_execution == "parallel":
-            pending = [execute_tool_call(call, tools) for call in calls]
+            pending = [
+                execute_tool_call(call, tools, definitions_by_name)
+                for call in calls
+            ]
             results = await asyncio.gather(*pending)
         else:
             raise ValueError(f"未知的工具执行方式：{tool_execution}")
