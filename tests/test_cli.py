@@ -542,3 +542,30 @@ class CliToolValidationTests(unittest.TestCase):
         self.assertEqual(third["messages"][-1], {
             "role": "tool", "tool_call_id": "call-good", "content": "Successfully wrote to note.txt",
         })
+
+
+class ReadPageCliTests(unittest.TestCase):
+    def test_cli_can_continue_a_limited_read(self):
+        with TemporaryDirectory() as directory:
+            (Path(directory) / "note.txt").write_bytes("甲\n乙\n丙\n".encode("utf-8"))
+            status, stdout, stderr, requests = run_cli_prompt(
+                directory, "每次最多读两行，读完 note.txt。",
+                tool_response("read", "page-1", {"path": "note.txt", "limit": 2}),
+                tool_response("read", "page-2", {"path": "note.txt", "offset": 3, "limit": 2}),
+                text_response("读到了甲、乙、丙。"),
+                options=("--tools", "read"),
+            )
+
+        self.assertEqual((status, stdout, stderr), (0, "读到了甲、乙、丙。\n", ""))
+        first, second, third = requests
+        parameters = first["tools"][0]["function"]["parameters"]
+        self.assertEqual(parameters["required"], ["path"])
+        for key in ("offset", "limit"):
+            self.assertIn(key, parameters["properties"])
+            self.assertEqual(parameters["properties"][key]["type"], "number")
+        self.assertEqual(second["messages"][-1], {
+            "role": "tool", "tool_call_id": "page-1", "content": "甲\n乙\n\n[Use offset=3 to continue.]",
+        })
+        self.assertEqual(third["messages"][-1], {
+            "role": "tool", "tool_call_id": "page-2", "content": "丙\n",
+        })
