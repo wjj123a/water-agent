@@ -2,6 +2,8 @@ import copy
 import json
 from pathlib import Path
 
+from providers.model_registry import normalize_model_input
+
 
 def merge_settings(
     user: dict,
@@ -46,6 +48,18 @@ def load_settings_file(path: Path) -> dict:
         or not all(isinstance(name, str) for name in tools)
     ):
         raise ValueError(f"{path} 中的 enabled_tools 必须是字符串列表")
+
+    model_inputs = settings.get("model_inputs")
+    if model_inputs is not None:
+        if not isinstance(model_inputs, dict):
+            raise ValueError(f"{path} 中的 model_inputs 必须是以模型名为键的对象")
+        for name, modalities in model_inputs.items():
+            if not name.strip():
+                raise ValueError(f"{path} 中的 model_inputs 模型名不能为空")
+            try:
+                normalize_model_input(modalities)
+            except ValueError as error:
+                raise ValueError(f"{path} 中的 model_inputs[{name!r}] 无效，{error}") from error
 
     return settings
 
@@ -115,6 +129,8 @@ def resolve_project_trust(
         if decision is not None:
             return decision
     return False
+
+
 def load_trust_file(path: Path) -> dict[str, bool | None]:
     decisions = _load_json_object(path)
 
@@ -126,6 +142,7 @@ def load_trust_file(path: Path) -> dict[str, bool | None]:
             raise ValueError(f"{path} 中的 {name!r} 只能是布尔值或 null")
 
     return decisions
+
 
 def _load_json_object(path: Path) -> dict:
     try:

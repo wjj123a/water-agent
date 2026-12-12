@@ -97,6 +97,15 @@ class RunPromptTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RunPromptImageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_only_model_rejects_images_before_creating_client(self):
+        factory = Mock()
+        with self.assertRaisesRegex(ValueError, "demo.*图片"):
+            await run_prompt(
+                "看图", "demo", client_factory=factory, model_input=["text"],
+                images=[{"type": "image", "mime_type": "image/gif", "data": "R0lGODlh"}],
+            )
+        factory.assert_not_called()
+
     async def run_with_images(self, images):
         client = make_client(AsyncMock())
         model = AsyncMock(return_value={

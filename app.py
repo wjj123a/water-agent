@@ -1,22 +1,29 @@
 from pathlib import Path
 
 from agent.loop import run_agent
+from providers.model_registry import normalize_model_input, require_image_input
 from providers.openai_chat import OpenAIChatModel
 from providers.openai_client import create_openai_client
 from tools.registry import create_workspace_tools
 
 
 async def run_prompt(
-        prompt,
-        model_name,
-        *,
-        client_factory,
-        base_url=None,
-        cwd: str | Path | None = None,
-        enabled_tools: list[str] | None = None,
-        system_prompt: str | None = None,
-        images: list[dict[str, str]] | None = None,
+    prompt,
+    model_name,
+    *,
+    client_factory,
+    base_url=None,
+    cwd: str | Path | None = None,
+    enabled_tools: list[str] | None = None,
+    system_prompt: str | None = None,
+    images: list[dict[str, str]] | None = None,
+    model_input: list[str] | tuple[str, ...] | None = None,
 ):
+    if model_input is not None:
+        modalities = normalize_model_input(model_input)
+        if images:
+            require_image_input(model_name, modalities)
+
     client = create_openai_client(client_factory, base_url=base_url)
     try:
         tools = {}

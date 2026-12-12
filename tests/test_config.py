@@ -149,3 +149,15 @@ class LoadSettingsTests(unittest.TestCase):
                     load_settings_file(self.user_file)
                 self.assertIn(str(self.user_file), str(error.exception))
                 self.assertIn(key, str(error.exception))
+
+    def test_model_inputs_are_validated_per_model(self):
+        valid = {"model_inputs": {"demo": ["text", "image"], "other": ["text"]}}
+        self.user_file.write_text(json.dumps(valid), encoding="utf-8")
+        self.assertEqual(load_settings_file(self.user_file), valid)
+        for invalid in ([], {"": ["text"]}, {"demo": "text,image"}, {"demo": ["text", "video"]}):
+            with self.subTest(invalid=invalid):
+                self.user_file.write_text(json.dumps({"model_inputs": invalid}), encoding="utf-8")
+                with self.assertRaises(ValueError) as caught:
+                    load_settings_file(self.user_file)
+                self.assertIn(str(self.user_file), str(caught.exception))
+                self.assertIn("model_inputs", str(caught.exception))

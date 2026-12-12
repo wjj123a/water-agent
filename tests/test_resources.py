@@ -8,8 +8,10 @@ from unittest.mock import patch
 
 from resources import (
     build_initial_prompt,
+    build_system_prompt,
     load_context_file,
     load_project_context_files,
+    load_system_prompt_files,
     process_file_arguments,
     render_project_context,
 )
@@ -231,3 +233,58 @@ class FileArgumentTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             process_file_arguments(["first.gif", bad.name], cwd=self.cwd)
         self.assertIn(str(bad), str(caught.exception))
+
+    def test_text_helper_points_to_mixed_attachment_reader(self):
+        (self.cwd / "demo.gif").write_bytes(b"GIF89a")
+        with self.assertRaisesRegex(ValueError, "process_file_arguments"):
+            build_initial_prompt("看图", ["demo.gif"], cwd=self.cwd)
+
+
+class SystemPromptTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.user = root / "user"
+        self.cwd = root / "work" / "app"
+        self.project = self.cwd / ".water_agent"
+        self.user.mkdir()
+        self.project.mkdir(parents=True)
+
+    def load(self, **options):
+        return load_system_prompt_files(self.cwd, self.user, **options)
+
+    def test_missing_files_do_not_search_parent_projects(self):
+        parent = self.cwd.parent / ".water_agent"
+        parent.mkdir()
+        (parent / "SYSTEM.md").write_text("父项目", encoding="utf-8")
+        self.assertEqual(self.load(project_trusted=True), (None, None))
+
+    def test_untrusted_project_is_skipped_even_if_files_are_broken(self):
+        for name in ("SYSTEM.md", "APPEND_SYSTEM.md"):
+            (self.project / name).write_bytes(b"\xff")
+            (self.user / name).write_text(name, encoding="utf-8-sig")
+        self.assertEqual(self.load(), ("SYSTEM.md", "APPEND_SYSTEM.md"))
+        self.assertEqual(self.load(project_trusted=1), ("SYSTEM.md", "APPEND_SYSTEM.md"))
+
+    def test_trusted_project_selects_each_file_independently(self):
+        (self.user / "SYSTEM.md").write_text("用户基础", encoding="utf-8")
+        (self.user / "APPEND_SYSTEM.md").write_text("用户补充", encoding="utf-8")
+        base = self.project / "SYSTEM.md"
+        base.write_text("项目基础", encoding="utf-8-sig")
+        self.assertEqual(self.load(project_trusted=True), ("项目基础", "用户补充"))
+        (self.project / "APPEND_SYSTEM.md").write_text("项目补充", encoding="utf-8")
+        self.assertEqual(self.load(project_trusted=True), ("项目基础", "项目补充"))
+        base.unlink()
+        self.assertEqual(self.load(project_trusted=True), ("用户基础", "项目补充"))
+
+    def test_empty_project_file_shadows_user_file(self):
+        (self.user / "SYSTEM.md").write_text("用户基础", encoding="utf-8")
+        (self.project / "SYSTEM.md").touch()
+        self.assertEqual(self.load(project_trusted=True), ("", None))
+
+    def test_build_prompt_skips_empty_sections(self):
+        self.assertEqual(build_system_prompt("", None, []), "")
+        self.assertEqual(build_system_prompt(None, "补充", []), "<addendum>\n补充\n</addendum>")
+
+    def test_long_inline_prompt_is_not_required_to_be_a_valid_path(self):
+        text = "逐行检查\n" * 1000
+        self.assertEqual(self.load(system_prompt=text), (text, None))

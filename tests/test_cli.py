@@ -831,3 +831,174 @@ class CliSettingsTests(unittest.TestCase):
         self.assertEqual((status, stdout), (1, ""))
         self.assertIn("图片", stderr)
         self.factory.assert_not_called()
+
+    def test_cli_model_input_sends_text_and_images_in_file_order(self):
+        import base64
+
+        self.user.write_text('{"model_name":"demo","model_inputs":{"demo":["text","image"]}}', encoding="utf-8")
+        (self.cwd / "AGENTS.md").write_text("项目说明", encoding="utf-8")
+        gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+        png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        (self.cwd / "first.gif").write_bytes(base64.b64decode(gif))
+        (self.cwd / "note.txt").write_text("说明", encoding="utf-8")
+        (self.cwd / "last.png").write_bytes(base64.b64decode(png))
+
+        result = self.invoke("@first.gif", "--no-tools", "@note.txt", "@last.png")
+        self.assertEqual(result, (0, "完成\n", ""))
+        request = self.create.await_args.kwargs
+        self.assertEqual(request["model"], "demo")
+        self.assertNotIn("tools", request)
+        system, user = request["messages"]
+        self.assertEqual(system["role"], "system")
+        self.assertIn("项目说明", system["content"])
+        folder = self.cwd.as_posix()
+        self.assertEqual(user, {"role": "user", "content": [
+            {"type": "text", "text": (
+                f'<file name="{folder}/first.gif"></file>\n'
+                f'<file name="{folder}/note.txt">\n说明\n</file>\n'
+                f'<file name="{folder}/last.png"></file>\n你好'
+            )},
+            {"type": "image_url", "image_url": {"url": f"data:image/gif;base64,{gif}"}},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}},
+        ]})
+
+    def test_cli_model_input_override_is_per_invocation(self):
+        self.user.write_text('{"model_name":"demo","model_inputs":{"demo":["text"]}}', encoding="utf-8")
+        (self.cwd / "demo.gif").write_bytes(b"GIF89a")
+        self.assertEqual(self.invoke("@demo.gif", "--model-input", "text,image"), (0, "完成\n", ""))
+        self.assertEqual(self.invoke("@demo.gif")[0], 1)
+        self.create.assert_awaited_once()
+
+    def test_cli_model_input_does_not_follow_model_switch_or_override(self):
+        self.user.write_text('{"model_name":"demo","model_inputs":{"demo":["text","image"]}}', encoding="utf-8")
+        (self.cwd / "demo.gif").write_bytes(b"GIF89a")
+        for options, model in ((("--model", "other"), "other"), (("--model-input", "text"), "demo")):
+            with self.subTest(options=options):
+                status, stdout, stderr = self.invoke("@demo.gif", *options)
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn(model, stderr)
+                self.assertIn("图片", stderr)
+                self.factory.assert_not_called()
+
+    def test_cli_model_input_respects_project_trust(self):
+        self.project.write_text('{"model_inputs":{"demo":["text","image"]}}', encoding="utf-8")
+        (self.cwd / "demo.gif").write_bytes(b"GIF89a")
+        self.assertEqual(self.invoke("--model", "demo", "@demo.gif", "--no-approve")[0], 1)
+        self.factory.assert_not_called()
+        self.assertEqual(self.invoke("--model", "demo", "@demo.gif", "--approve")[0], 0)
+        self.create.assert_awaited_once()
+
+    def test_cli_bmp_uses_png_data_url_and_keeps_source(self):
+        import base64
+        from PIL import Image
+
+        path = self.cwd / "red.bin"
+        Image.new("RGB", (1, 1), "red").save(path, format="BMP")
+        before = path.read_bytes()
+        result = self.invoke("@red.bin", "--model", "demo", "--model-input", "text,image")
+        self.assertEqual(result, (0, "完成\n", ""))
+        text, image = self.create.await_args.kwargs["messages"][-1]["content"]
+        self.assertEqual(text["text"], (
+            f'<file name="{path.as_posix()}">[Image converted from image/bmp to image/png.]</file>\n你好'
+        ))
+        prefix, encoded = image["image_url"]["url"].split(",", 1)
+        self.assertEqual(prefix, "data:image/png;base64")
+        with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as decoded:
+            self.assertEqual(decoded.format, "PNG")
+            self.assertEqual(decoded.getpixel((0, 0)), (255, 0, 0))
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_cli_truncated_bmp_stops_before_client_creation(self):
+        from PIL import Image
+
+        path = self.cwd / "broken.bmp"
+        Image.new("RGB", (2, 2)).save(path, format="BMP")
+        path.write_bytes(path.read_bytes()[:54])
+        status, stdout, stderr = self.invoke("@broken.bmp", "--model", "demo", "--model-input", "text,image")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn(str(path), stderr)
+        self.assertIn("BMP", stderr)
+        self.factory.assert_not_called()
+
+    def test_no_approve_keeps_agents_but_skips_project_settings_and_system_files(self):
+        self.trust.write_text(json.dumps({str(self.cwd): True}), encoding="utf-8")
+        self.user.write_text('{"model_name":"user-model"}', encoding="utf-8")
+        self.project.write_text("{broken", encoding="utf-8")
+        (self.project.parent / "SYSTEM.md").write_bytes(b"\xff")
+        (self.project.parent / "APPEND_SYSTEM.md").write_text("项目追加指令", encoding="utf-8")
+        (self.cwd / "AGENTS.md").write_text("普通项目规范", encoding="utf-8")
+
+        self.assertEqual(self.invoke("--no-approve"), (0, "完成\n", ""))
+        request = self.create.await_args.kwargs
+        self.assertEqual(request["model"], "user-model")
+        system, user = request["messages"]
+        self.assertEqual(system["role"], "system")
+        self.assertIn("普通项目规范", system["content"])
+        self.assertNotIn("项目追加指令", system["content"])
+        self.assertEqual(user, {"role": "user", "content": "你好"})
+
+    def test_trusted_prompt_uses_user_fallback_before_project_context(self):
+        self.trust.write_text(json.dumps({str(self.cwd.parent): True}), encoding="utf-8")
+        (self.project.parent / "SYSTEM.md").write_text("项目基础", encoding="utf-8")
+        (self.user.parent / "APPEND_SYSTEM.md").write_text("用户补充", encoding="utf-8")
+        agents = self.cwd / "AGENTS.md"
+        agents.write_text("先跑测试", encoding="utf-8")
+
+        self.assertEqual(self.invoke("--model", "demo"), (0, "完成\n", ""))
+        expected = (
+            "项目基础\n\n<addendum>\n用户补充\n</addendum>\n\n"
+            "<project_context>\nProject-specific instructions and guidelines:\n\n"
+            f'<project_instructions path="{agents}">\n先跑测试\n</project_instructions>\n'
+            "</project_context>"
+        )
+        self.assertEqual(self.create.await_args.kwargs["messages"], [
+            {"role": "system", "content": expected},
+            {"role": "user", "content": "你好"},
+        ])
+
+    def test_explicit_base_file_preserves_project_append_without_context_files(self):
+        (self.project.parent / "SYSTEM.md").write_bytes(b"\xff")
+        (self.project.parent / "APPEND_SYSTEM.md").write_text("项目补充", encoding="utf-8")
+        (self.cwd / "base.md").write_text("本次基础", encoding="utf-8-sig")
+        (self.cwd / "AGENTS.md").write_bytes(b"\xff")
+        for flag in ("--no-context-files", "-nc"):
+            with self.subTest(flag=flag):
+                result = self.invoke("--model", "demo", "--approve", "--system-prompt", "base.md", flag)
+                self.assertEqual(result, (0, "完成\n", ""))
+                system, user = self.create.await_args.kwargs["messages"]
+                self.assertEqual(system["content"], "本次基础\n\n<addendum>\n项目补充\n</addendum>")
+                self.assertEqual(user["content"], "你好")
+
+    def test_repeated_append_replaces_automatic_append_only(self):
+        (self.user.parent / "SYSTEM.md").write_text("用户基础", encoding="utf-8")
+        (self.user.parent / "APPEND_SYSTEM.md").write_bytes(b"\xff")
+        (self.cwd / "extra.md").write_text("再总结", encoding="utf-8-sig")
+        result = self.invoke(
+            "--model", "demo", "--append-system-prompt", "先测试", "--append-system-prompt", "extra.md"
+        )
+        self.assertEqual(result, (0, "完成\n", ""))
+        system, user = self.create.await_args.kwargs["messages"]
+        self.assertEqual(system["content"], "用户基础\n\n<addendum>\n先测试\n\n再总结\n</addendum>")
+        self.assertEqual(user["content"], "你好")
+
+    def test_broken_selected_prompt_reports_path_before_creating_client(self):
+        path = self.project.parent / "APPEND_SYSTEM.md"
+        path.write_bytes(b"\xff")
+        status, stdout, stderr = self.invoke("--model", "demo", "--approve")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn(str(path), stderr)
+        self.assertIn("UTF-8", stderr)
+        self.factory.assert_not_called()
+
+    def test_child_denial_overrides_parent_trust_for_prompt_files(self):
+        decisions = {str(self.cwd.parent): True, str(self.cwd): False}
+        self.trust.write_text(json.dumps(decisions), encoding="utf-8")
+        (self.project.parent / "SYSTEM.md").write_bytes(b"\xff")
+        (self.user.parent / "SYSTEM.md").write_text("用户基础", encoding="utf-8")
+        (self.project.parent / "APPEND_SYSTEM.md").write_text("项目补充", encoding="utf-8")
+        (self.user.parent / "APPEND_SYSTEM.md").write_text("用户补充", encoding="utf-8")
+
+        self.assertEqual(self.invoke("--model", "demo"), (0, "完成\n", ""))
+        system, user = self.create.await_args.kwargs["messages"]
+        self.assertEqual(system["content"], "用户基础\n\n<addendum>\n用户补充\n</addendum>")
+        self.assertEqual(user["content"], "你好")

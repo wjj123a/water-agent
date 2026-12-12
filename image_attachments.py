@@ -1,5 +1,8 @@
 import base64
+from io import BytesIO
 from struct import unpack_from
+
+from PIL import Image
 
 
 def detect_image_mime_type(data: bytes) -> str | None:
@@ -51,10 +54,24 @@ def _has_bmp_header(data: bytes) -> bool:
     return planes == 1 and bits in (1, 4, 8, 16, 24, 32)
 
 
+def _bmp_to_png(data: bytes) -> bytes:
+    """只在内存中转换，保留原图尺寸。"""
+    try:
+        with Image.open(BytesIO(data), formats=("BMP",)) as image, BytesIO() as output:
+            image.save(output, format="PNG")
+            return output.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise ValueError(f"BMP 转 PNG 失败，{error}") from error
+
+
 def build_image_block(
     data: bytes,
     mime_type: str,
 ) -> dict[str, str]:
+    if mime_type == "image/bmp":
+        data = _bmp_to_png(data)
+        mime_type = "image/png"
+
     return {
         "type": "image",
         "mime_type": mime_type,

@@ -3,6 +3,9 @@ import json
 import struct
 import unittest
 import zlib
+from io import BytesIO
+
+from PIL import Image
 
 from image_attachments import build_image_block, detect_image_mime_type
 
@@ -77,3 +80,29 @@ class ImageBlockTests(unittest.TestCase):
         restored = json.loads(json.dumps(block))
         self.assertEqual(restored["mime_type"], "image/gif")
         self.assertEqual(base64.b64decode(restored["data"], validate=True), data)
+
+    def test_bmp_is_reencoded_as_png_without_changing_pixels(self):
+        original = Image.new("RGB", (2, 2))
+        original.putdata([(255, 0, 0), (0, 255, 0), (0, 0, 255), (1, 2, 3)])
+        bmp = BytesIO()
+        original.save(bmp, format="BMP")
+        block = build_image_block(bmp.getvalue(), "image/bmp")
+        self.assertEqual(block["mime_type"], "image/png")
+        png = base64.b64decode(block["data"], validate=True)
+        self.assertEqual(detect_image_mime_type(png), "image/png")
+        with Image.open(BytesIO(png)) as decoded:
+            self.assertEqual(decoded.format, "PNG")
+            self.assertEqual(decoded.size, original.size)
+            self.assertEqual(decoded.convert("RGB").tobytes(), original.tobytes())
+
+    def test_bmp_conversion_leaves_other_formats_unchanged(self):
+        for data, mime in (
+            (b"GIF89a", "image/gif"),
+            (b"\xff\xd8\xff\xe0", "image/jpeg"),
+            (b"\x89PNG\r\n\x1a\n", "image/png"),
+            (b"RIFF\x10\x00\x00\x00WEBP", "image/webp"),
+        ):
+            with self.subTest(mime=mime):
+                block = build_image_block(data, mime)
+                self.assertEqual(block["mime_type"], mime)
+                self.assertEqual(base64.b64decode(block["data"], validate=True), data)
