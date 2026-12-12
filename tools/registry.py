@@ -5,6 +5,7 @@ from tools.edit import EDIT_TOOL_DEFINITION, create_edit_tool
 from tools.find import FIND_TOOL_DEFINITION, create_find_tool
 from tools.grep import GREP_TOOL_DEFINITION, create_grep_tool
 from tools.ls import LS_TOOL_DEFINITION, create_ls_tool
+from tools.powershell import POWERSHELL_TOOL_DEFINITION, create_powershell_tool
 from tools.read import READ_TOOL_DEFINITION, create_read_tool
 from tools.write import WRITE_TOOL_DEFINITION, create_write_tool
 
@@ -16,6 +17,7 @@ _WORKSPACE_TOOLS = (
     (GREP_TOOL_DEFINITION, create_grep_tool),
     (WRITE_TOOL_DEFINITION, create_write_tool),
     (EDIT_TOOL_DEFINITION, create_edit_tool),
+    (POWERSHELL_TOOL_DEFINITION, create_powershell_tool),
 )
 
 

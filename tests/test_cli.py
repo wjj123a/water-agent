@@ -1,9 +1,11 @@
 import io
 import json
 import os
+import sys
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
+from shutil import which
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -39,13 +41,18 @@ def text_response(text):
     return SimpleNamespace(choices=[choice])
 
 
-def run_cli_prompt(workspace, prompt, *responses):
+def run_cli_prompt(workspace, prompt, *responses, cwd=None):
     create = AsyncMock(side_effect=responses)
     stdout = io.StringIO()
     stderr = io.StringIO()
-    with chdir(workspace), patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
+    argv = [prompt, "--model", "test-model"]
+    if cwd is not None:
+        argv.extend(["--cwd", str(cwd)])
+    env = {key: os.environ[key] for key in ("SystemRoot", "PATH") if key in os.environ}
+    env["OPENAI_API_KEY"] = "fake-key"
+    with chdir(workspace), patch.dict(os.environ, env, clear=True):
         with redirect_stdout(stdout), redirect_stderr(stderr):
-            status = main([prompt, "--model", "test-model"], client_factory=make_client_factory(create))
+            status = main(argv, client_factory=make_client_factory(create))
     requests = [call.kwargs for call in create.await_args_list]
     return status, stdout.getvalue(), stderr.getvalue(), requests
 
@@ -400,3 +407,51 @@ class CliTests(unittest.TestCase):
         self.assertEqual(third["messages"][-1], {
             "role": "tool", "tool_call_id": "call-read", "content": updated.replace("\r\n", "\n"),
         })
+
+
+@unittest.skipUnless(sys.platform == "win32" and which("powershell.exe"), "Requires Windows PowerShell")
+class PowerShellCliTests(unittest.TestCase):
+    def test_runs_powershell_in_explicit_cli_working_directory(self):
+        arguments = {"command": "Get-Content -LiteralPath 'note.txt' -Encoding UTF8", "timeout": 10}
+        with TemporaryDirectory() as directory:
+            project = Path(directory) / "project space"
+            project.mkdir()
+            (project / "note.txt").write_text("你好\n", encoding="utf-8")
+            status, stdout, stderr, requests = run_cli_prompt(
+                directory, "用 PowerShell 读取 note.txt。",
+                tool_response("powershell", "call-powershell", arguments),
+                text_response("读到了你好。"),
+                cwd=project,
+            )
+
+        self.assertEqual((status, stdout, stderr), (0, "读到了你好。\n", ""))
+        first, second = requests
+        tools = [tool for tool in first["tools"] if tool["function"]["name"] == "powershell"]
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["type"], "function")
+        parameters = tools[0]["function"]["parameters"]
+        self.assertEqual(parameters["required"], ["command"])
+        self.assertEqual(parameters["properties"]["command"]["type"], "string")
+        self.assertEqual(parameters["properties"]["timeout"]["type"], "number")
+        self.assertEqual(second["tools"], first["tools"])
+        call, = second["messages"][-2]["tool_calls"]
+        self.assertEqual(call["id"], "call-powershell")
+        self.assertEqual(json.loads(call["function"]["arguments"]), arguments)
+        self.assertEqual(second["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-powershell", "content": "Exit code: 0\nstdout:\n你好\nstderr:\n",
+        })
+
+    def test_reports_powershell_failure_to_cli_model(self):
+        command = "[Console]::Error.WriteLine('diagnostic'); exit 7"
+        with TemporaryDirectory() as directory:
+            status, stdout, stderr, requests = run_cli_prompt(
+                directory, "运行 PowerShell 并解释错误。",
+                tool_response("powershell", "call-failed", {"command": command}),
+                text_response("命令退出码为 7。"),
+            )
+
+        self.assertEqual((status, stdout, stderr), (0, "命令退出码为 7。\n", ""))
+        result = requests[1]["messages"][-1]
+        self.assertEqual(result["role"], "tool")
+        self.assertEqual(result["tool_call_id"], "call-failed")
+        self.assertIn("Exit code: 7\nstdout:\n\nstderr:\ndiagnostic", result["content"])
