@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from water_agent import app
 from water_agent.app import run_prompt
 from water_agent.resources import render_project_context
 
@@ -165,3 +166,68 @@ class RunPromptImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(followup[:2], initial)
         self.assertEqual(followup[-1], {"role": "tool", "tool_call_id": "read-1", "content": "说明"})
         self.assertEqual(history[1]["content"][1], image)
+
+    async def test_closes_client_when_session_prompt_raises(self):
+        client = make_client(AsyncMock())
+        images = [{"type": "image", "mime_type": "image/gif", "data": "R0lGODlh"}]
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}),
+            patch("water_agent.app.AgentSession.prompt", side_effect=RuntimeError("会话失败")) as prompt,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "会话失败"):
+                await run_prompt(
+                    "看图", "test-model", client_factory=Mock(return_value=client), images=images,
+                )
+
+        prompt.assert_awaited_once_with("看图", images=images)
+        client.close.assert_awaited_once()
+
+
+class CreateSessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}))
+        self.create = AsyncMock()
+        self.client = make_client(self.create)
+        self.factory = Mock(return_value=self.client)
+
+    async def test_two_prompts_share_history_and_one_client_until_exit(self):
+        def reply(text):
+            message = SimpleNamespace(content=text, tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
+
+        self.create.side_effect = [reply("记住了。"), reply("小明。")]
+        async with app.create_session(
+            "test-model", client_factory=self.factory, system_prompt="简短回答",
+        ) as session:
+            await session.prompt("我叫小明")
+            self.client.close.assert_not_awaited()
+            history = await session.prompt("我叫什么？")
+            self.client.close.assert_not_awaited()
+
+        self.factory.assert_called_once_with(api_key="fake-key")
+        self.client.close.assert_awaited_once()
+        first, second = [call.kwargs["messages"] for call in self.create.await_args_list]
+        self.assertEqual(first, [
+            {"role": "system", "content": "简短回答"},
+            {"role": "user", "content": "我叫小明"},
+        ])
+        self.assertEqual(second, [
+            *first,
+            {"role": "assistant", "content": "记住了。"},
+            {"role": "user", "content": "我叫什么？"},
+        ])
+        self.assertEqual(len(history), 5)
+        self.assertEqual(history[-1]["content"], [{"type": "text", "text": "小明。"}])
+
+    async def test_closes_client_if_caller_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "输入失败"):
+            async with app.create_session("test-model", client_factory=self.factory):
+                raise RuntimeError("输入失败")
+        self.client.close.assert_awaited_once()
+
+    async def test_closes_client_if_session_setup_fails(self):
+        with patch("water_agent.app.AgentSession", side_effect=ValueError("初始化失败")):
+            with self.assertRaisesRegex(ValueError, "初始化失败"):
+                async with app.create_session("test-model", client_factory=self.factory):
+                    self.fail("会话初始化失败时不应进入上下文")
+        self.client.close.assert_awaited_once()
