@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -93,3 +94,52 @@ class LsToolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(result["is_error"], True)
                     self.assertIn(path, result["content"][0]["text"])
                     self.assertEqual(requests, [history[:1], history[:3]])
+
+
+class LsLimitTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.cwd = Path(self.enterContext(TemporaryDirectory()))
+        self.ls = create_ls_tool(self.cwd)
+
+    def create_files(self, names):
+        for name in names:
+            (self.cwd / name).touch()
+
+    async def test_limit_applies_after_sorting_and_exact_count_has_no_notice(self):
+        (self.cwd / "z.txt").touch()
+        (self.cwd / "Beta").mkdir()
+        (self.cwd / "a.txt").touch()
+
+        self.assertEqual(await self.ls(limit=2), [{
+            "type": "text", "text": "a.txt\nBeta/\n\n[2 entries limit reached. Use limit=4 for more]",
+        }])
+        self.assertEqual(await self.ls(limit=3), [{"type": "text", "text": "a.txt\nBeta/\nz.txt"}])
+
+    async def test_default_limit_is_500_and_can_be_raised(self):
+        names = [f"{i:03}.txt" for i in range(501)]
+        await asyncio.to_thread(self.create_files, names)
+        expected = "\n".join(names[:500]) + "\n\n[500 entries limit reached. Use limit=1000 for more]"
+        self.assertEqual(await self.ls(), [{"type": "text", "text": expected}])
+        self.assertEqual(await self.ls(limit=1000), [{"type": "text", "text": "\n".join(names)}])
+
+    async def test_utf8_byte_budget_counts_newlines_and_directory_slash(self):
+        # 256 个 199 字节的名称、255 个换行、一个目录后缀，恰好 50 KiB。
+        names = [f"{i:04}" + "中" * 65 for i in range(256)]
+        await asyncio.to_thread(self.create_files, names[:-1])
+        (self.cwd / names[-1]).mkdir()
+        body = "\n".join(names) + "/"
+        self.assertEqual(len(body.encode("utf-8")), 50 * 1024)
+        self.assertEqual(await self.ls(), [{"type": "text", "text": body}])
+
+        (self.cwd / "z.txt").touch()
+        self.assertEqual(await self.ls(), [{"type": "text", "text": body + "\n\n[50 KiB limit reached]"}])
+
+        # 最后一个目录多一个字节，必须连同斜杠一起省略。
+        (self.cwd / names[-1]).rename(self.cwd / (names[-1] + "x"))
+        expected = "\n".join(names[:-1]) + "\n\n[50 KiB limit reached]"
+        self.assertEqual(await self.ls(), [{"type": "text", "text": expected}])
+
+    async def test_invalid_limits_are_rejected_even_for_an_empty_directory(self):
+        for value in (0, -1, 1.5, True, "2", None):
+            with self.subTest(limit=value), self.assertRaisesRegex(ValueError, "limit"):
+                await self.ls(limit=value)

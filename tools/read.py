@@ -1,8 +1,12 @@
 import asyncio
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TextIO
+
+from tools.truncate import DEFAULT_MAX_BYTES as MAX_BYTES
+from tools.truncate import truncate_head, validate_positive_int
 
 MAX_LINES = 2000
-MAX_BYTES = 50 * 1024
 
 
 READ_TOOL_DEFINITION = {
@@ -20,14 +24,22 @@ READ_TOOL_DEFINITION = {
 }
 
 
-def _read_page(target: Path, offset: int, limit: int) -> str:
-    for name, value in (("offset", offset), ("limit", limit)):
-        if type(value) is not int or value < 1:
-            raise ValueError(f"{name} must be a positive integer")
+def _page_lines(file: TextIO, limit: int) -> Iterator[str]:
+    for _ in range(limit):
+        # 任何超过此长度的片段都会触发字节上限，无需读完整行。
+        line = file.readline(MAX_BYTES + 1)
+        if not line:
+            return
+        yield line
+    # 数量已满时，截断器只需知道还有下一行。
+    if extra := file.read(1):
+        yield extra
 
+
+def _read_page(target: Path, offset: int, limit: int) -> str:
+    validate_positive_int("offset", offset)
+    validate_positive_int("limit", limit)
     limit = min(limit, MAX_LINES)
-    lines = []
-    remaining = MAX_BYTES
     line_no = 1
 
     with target.open(encoding="utf-8") as file:
@@ -39,29 +51,16 @@ def _read_page(target: Path, offset: int, limit: int) -> str:
             if chunk.endswith("\n"):
                 line_no += 1
 
-        while len(lines) < limit:
-            # readline 按字符计数，多读一个字符即可识别超长行。
-            line = file.readline(remaining + 1)
-            if not line:
-                if not lines and offset > 1:
-                    raise ValueError(f"offset={offset} is beyond end of file")
-                return "".join(lines)
+        page = truncate_head(_page_lines(file, limit), limit=limit, separator="")
 
-            size = len(line.encode("utf-8"))
-            if size > remaining:
-                if not lines:
-                    raise ValueError(f"Line {line_no} exceeds {MAX_BYTES} bytes")
-                break
-
-            lines.append(line)
-            remaining -= size
-            line_no += 1
-        else:
-            # 恰好读满指定行数时，确认文件中还有内容再提示续读。
-            if not file.read(1):
-                return "".join(lines)
-
-    return "".join(lines) + f"\n[Use offset={line_no} to continue.]"
+    if page.count == 0:
+        if page.reason == "bytes":
+            raise ValueError(f"Line {offset} exceeds {MAX_BYTES} bytes")
+        if offset > 1:
+            raise ValueError(f"offset={offset} is beyond end of file")
+    if page.reason:
+        return page.text + f"\n[Use offset={offset + page.count} to continue.]"
+    return page.text
 
 
 def create_read_tool(cwd: str | Path):

@@ -569,3 +569,61 @@ class ReadPageCliTests(unittest.TestCase):
         self.assertEqual(third["messages"][-1], {
             "role": "tool", "tool_call_id": "page-2", "content": "丙\n",
         })
+
+
+class LsLimitCliTests(unittest.TestCase):
+    def test_ls_limit_is_optional_and_can_be_raised_by_the_model(self):
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            docs = workspace / "docs"
+            docs.mkdir()
+            (docs / "a.txt").touch()
+            (docs / "Beta").mkdir()
+            (docs / "z.txt").touch()
+            status, stdout, stderr, requests = run_cli_prompt(
+                workspace, "列出 docs 中的全部条目",
+                tool_response("ls", "ls-small", {"path": "docs", "limit": 2}),
+                tool_response("ls", "ls-more", {"path": "docs", "limit": 4}),
+                text_response("共三项。"),
+            )
+        self.assertEqual((status, stdout, stderr), (0, "共三项。\n", ""))
+        functions = {t["function"]["name"]: t["function"] for t in requests[0]["tools"]}
+        parameters = functions["ls"]["parameters"]
+        self.assertIn("limit", parameters["properties"])
+        self.assertEqual(parameters["properties"]["limit"]["type"], "number")
+        self.assertNotIn("limit", parameters.get("required", []))
+        self.assertEqual(requests[1]["messages"][-1], {
+            "role": "tool", "tool_call_id": "ls-small",
+            "content": "a.txt\nBeta/\n\n[2 entries limit reached. Use limit=4 for more]",
+        })
+        self.assertEqual(requests[2]["messages"][-1], {
+            "role": "tool", "tool_call_id": "ls-more", "content": "a.txt\nBeta/\nz.txt",
+        })
+
+
+class SearchLimitCliTests(unittest.TestCase):
+    def test_find_and_grep_expose_and_apply_limit(self):
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            for name in ("a.txt", "b.txt", "c.txt"):
+                (workspace / name).write_bytes(b"TODO\n")
+            status, stdout, stderr, requests = run_cli_prompt(
+                workspace, "查找文本文件和待办事项",
+                tool_response("find", "files", {"pattern": "*.txt", "limit": 2}),
+                tool_response("grep", "hits", {"pattern": "TODO", "limit": 2}),
+                text_response("完成"),
+                options=("--tools", "find,grep"),
+            )
+        self.assertEqual((status, stdout, stderr), (0, "完成\n", ""))
+        for tool in requests[0]["tools"]:
+            parameters = tool["function"]["parameters"]
+            self.assertEqual(parameters["properties"]["limit"]["type"], "number")
+            self.assertEqual(parameters["required"], ["pattern"])
+        self.assertEqual(requests[1]["messages"][-1], {
+            "role": "tool", "tool_call_id": "files",
+            "content": "a.txt\nb.txt\n\n[2 results limit reached. Use limit=4 for more]",
+        })
+        self.assertEqual(requests[2]["messages"][-1], {
+            "role": "tool", "tool_call_id": "hits",
+            "content": "a.txt:1: TODO\nb.txt:1: TODO\n\n[2 matches limit reached. Use limit=4 for more]",
+        })

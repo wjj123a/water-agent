@@ -5,6 +5,7 @@ import os
 from contextlib import suppress
 from pathlib import Path
 
+from tools.output_accumulator import OutputResult, OutputAccumulator
 
 POWERSHELL_TOOL_DEFINITION = {
     "name": "powershell",
@@ -24,12 +25,14 @@ POWERSHELL_TOOL_DEFINITION = {
 }
 
 
-def _decode_output(data: bytes) -> str:
-    return data.decode("utf-8", errors="replace").replace("\r\n", "\n").rstrip("\n")
-
-
-def _format_output(stdout: bytes, stderr: bytes) -> str:
-    return f"stdout:\n{_decode_output(stdout)}\nstderr:\n{_decode_output(stderr)}"
+def _format_output(
+    stdout: OutputResult,
+    stderr: OutputResult,
+) -> str:
+    return (
+        f"stdout:\n{_format_stream(stdout)}\n"
+        f"stderr:\n{_format_stream(stderr)}"
+    )
 
 
 async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
@@ -60,7 +63,7 @@ def create_powershell_tool(cwd: str | Path):
 
     async def powershell(command: str, timeout: float | None = None) -> list[dict[str, str]]:
         if timeout is not None and (
-            type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
+                type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
         ):
             raise ValueError("Invalid timeout: expected a positive finite number of seconds")
 
@@ -68,9 +71,9 @@ def create_powershell_tool(cwd: str | Path):
             raise NotADirectoryError(f"Invalid working directory: {workspace}")
 
         script = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
-            "$ProgressPreference = 'SilentlyContinue'\n"
-            + command
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+                "$ProgressPreference = 'SilentlyContinue'\n"
+                + command
         )
 
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
@@ -87,7 +90,7 @@ def create_powershell_tool(cwd: str | Path):
             stderr=asyncio.subprocess.PIPE,
         )
 
-        output = asyncio.create_task(process.communicate())
+        output = asyncio.create_task(_collect_output(process))
         try:
             stdout, stderr = await asyncio.wait_for(asyncio.shield(output), timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
@@ -106,3 +109,60 @@ def create_powershell_tool(cwd: str | Path):
         return [{"type": "text", "text": text}]
 
     return powershell
+
+
+async def _read_stream(
+        stream: asyncio.StreamReader,
+) -> OutputResult:
+    acc = OutputAccumulator()
+
+    try:
+        while True:
+            # 1. 读取数据
+            chunk = await stream.read(8192)
+
+            # 2. 判断是否读取结束
+            if not chunk:
+                break
+
+            # 3. 追加数据
+            await asyncio.to_thread(acc.append, chunk)
+
+    finally:
+        # 4. 关闭文件并获取结果
+        result = await asyncio.to_thread(acc.finish)
+
+    return result
+
+
+async def _collect_output(
+    process: asyncio.subprocess.Process,
+) -> tuple[OutputResult, OutputResult]:
+
+    # 1. 确认两个输出管道存在
+    assert process.stdout is not None
+    assert process.stderr is not None
+
+    # 2. 并发读取标准输出和标准错误
+    stdout, stderr = await asyncio.gather(
+        _read_stream(process.stdout),
+        _read_stream(process.stderr),
+    )
+
+    # 3. 等待进程退出
+    await process.wait()
+
+    # 4. 返回两个输出结果
+    return stdout, stderr
+
+
+def _format_stream(result: OutputResult) -> str:
+    if not result.truncated:
+        return result.text
+
+    if result.log_path is not None:
+        detail = f"Full output: {result.log_path}"
+    else:
+        detail = f"Could not save full output: {result.error}"
+
+    return f"{result.text}\n[Output truncated. {detail}]"
