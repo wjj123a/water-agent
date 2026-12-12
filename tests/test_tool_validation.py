@@ -63,3 +63,56 @@ class ToolValidationTests(unittest.TestCase):
             with self.subTest(timeout=timeout):
                 arguments = {"command": "exit 0", "timeout": timeout}
                 self.assertEqual(validate_tool_arguments(POWERSHELL_TOOL_DEFINITION, arguments), arguments)
+
+
+class NestedToolValidationTests(unittest.TestCase):
+    def test_deletion_in_a_batch_returns_an_independent_copy(self):
+        arguments = {"path": "note.txt", "edits": [
+            {"oldText": "草稿", "newText": "完成"},
+            {"oldText": "备注", "newText": ""},
+        ]}
+        result = validate_tool_arguments(EDIT_TOOL_DEFINITION, arguments)
+
+        self.assertEqual(result, arguments)
+        self.assertIsNot(result["edits"][1], arguments["edits"][1])
+
+    def test_empty_edits_violates_min_items(self):
+        with self.assertRaises(ValueError) as error:
+            validate_tool_arguments(EDIT_TOOL_DEFINITION, {"path": "note.txt", "edits": []})
+        self.assertIn("edit.edits", str(error.exception))
+        self.assertIn("minItems", str(error.exception))
+
+    def test_second_edit_errors_include_index_and_field(self):
+        first = {"oldText": "草稿", "newText": "完成"}
+        cases = [
+            (None, "edit.edits.1", "object"),
+            ({"oldText": "备注"}, "edit.edits.1.newText", "required"),
+            ({"newText": ""}, "edit.edits.1.oldText", "required"),
+            ({"oldText": 42, "newText": ""}, "edit.edits.1.oldText", "string"),
+            ({"oldText": "备注", "newText": None}, "edit.edits.1.newText", "string"),
+            ({"oldText": "", "newText": ""}, "edit.edits.1.oldText", "minLength"),
+        ]
+        for second, path, reason in cases:
+            with self.subTest(second=second):
+                arguments = {"path": "note.txt", "edits": [first, second]}
+                with self.assertRaises(ValueError) as error:
+                    validate_tool_arguments(EDIT_TOOL_DEFINITION, arguments)
+                self.assertIn(path, str(error.exception))
+                self.assertIn(reason, str(error.exception))
+
+    def test_limits_come_from_schema_for_arrays_of_strings(self):
+        definition = {
+            "name": "tag",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "labels": {"type": "array", "minItems": 2, "items": {"type": "string", "minLength": 2}},
+                },
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "minItems"):
+            validate_tool_arguments(definition, {"labels": ["草稿"]})
+        with self.assertRaisesRegex(ValueError, "minLength"):
+            validate_tool_arguments(definition, {"labels": ["草稿", "好"]})
+        arguments = {"labels": ["草稿", "完成"]}
+        self.assertEqual(validate_tool_arguments(definition, arguments), arguments)

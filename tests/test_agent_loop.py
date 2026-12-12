@@ -370,3 +370,31 @@ class AgentToolValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(history[2]["is_error"])
         self.assertEqual(history[1], original)
         self.assertEqual(model.requests[1][1], original)
+
+    async def test_nested_error_reaches_model_before_edit_runs(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "修改文件。"}]}
+        call = {
+            "type": "tool_call", "id": "call-edit", "name": "edit",
+            "arguments": {"path": "note.txt", "edits": [
+                {"oldText": "草稿", "newText": "完成"},
+                {"oldText": "", "newText": ""},
+            ]},
+        }
+        assistant = {"role": "assistant", "content": [call]}
+        final = {"role": "assistant", "content": [{"type": "text", "text": "第二项缺少原文。"}]}
+        model = ScriptedModel(assistant, final)
+        calls = []
+
+        async def edit(path, edits):
+            calls.append((path, edits))
+            return [{"type": "text", "text": "ok"}]
+
+        history = await run_agent([user], model, {"edit": edit}, tool_definitions=[EDIT_TOOL_DEFINITION])
+
+        self.assertEqual(calls, [])
+        result = history[2]
+        self.assertEqual(result["tool_call_id"], "call-edit")
+        self.assertTrue(result["is_error"])
+        self.assertIn("edit.edits.1.oldText", result["content"][0]["text"])
+        self.assertIn("minLength", result["content"][0]["text"])
+        self.assertEqual(model.requests, [[user], [user, assistant, result]])
