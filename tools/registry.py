@@ -9,7 +9,6 @@ from tools.powershell import POWERSHELL_TOOL_DEFINITION, create_powershell_tool
 from tools.read import READ_TOOL_DEFINITION, create_read_tool
 from tools.write import WRITE_TOOL_DEFINITION, create_write_tool
 
-
 _WORKSPACE_TOOLS = (
     (READ_TOOL_DEFINITION, create_read_tool),
     (LS_TOOL_DEFINITION, create_ls_tool),
@@ -21,12 +20,16 @@ _WORKSPACE_TOOLS = (
 )
 
 
-def create_workspace_tools(cwd: str | Path):
+def create_workspace_tools(
+        cwd: str | Path,
+        enabled_tools: list[str] | None = None,
+):
     tools = {}
     tool_definitions = []
 
     for definition, factory in _WORKSPACE_TOOLS:
-        tools[definition["name"]] = factory(cwd)
-        tool_definitions.append(deepcopy(definition))
+        if enabled_tools is None or definition["name"] in enabled_tools:
+            tools[definition["name"]] = factory(cwd)
+            tool_definitions.append(deepcopy(definition))
 
     return tools, tool_definitions
