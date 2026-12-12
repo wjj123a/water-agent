@@ -1,6 +1,7 @@
 from copy import deepcopy
 from pathlib import Path
 
+from tools.bash import BASH_TOOL_DEFINITION, create_bash_tool
 from tools.edit import EDIT_TOOL_DEFINITION, create_edit_tool
 from tools.find import FIND_TOOL_DEFINITION, create_find_tool
 from tools.grep import GREP_TOOL_DEFINITION, create_grep_tool
@@ -17,6 +18,7 @@ _WORKSPACE_TOOLS = (
     (WRITE_TOOL_DEFINITION, create_write_tool),
     (EDIT_TOOL_DEFINITION, create_edit_tool),
     (POWERSHELL_TOOL_DEFINITION, create_powershell_tool),
+    (BASH_TOOL_DEFINITION, create_bash_tool),
 )
 
 

@@ -66,7 +66,7 @@ class CliToolSelectionTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertCountEqual(
             [tool["function"]["name"] for tool in requests[0]["tools"]],
-            ["read", "ls", "find", "grep", "write", "edit", "powershell"],
+            ["read", "ls", "find", "grep", "write", "edit", "powershell", "bash"],
         )
 
     def test_tools_allows_read_but_blocks_unlisted_write(self):
@@ -627,3 +627,37 @@ class SearchLimitCliTests(unittest.TestCase):
             "role": "tool", "tool_call_id": "hits",
             "content": "a.txt:1: TODO\nb.txt:1: TODO\n\n[2 matches limit reached. Use limit=4 for more]",
         })
+
+
+class BashCliTests(unittest.TestCase):
+    def test_bash_only_returns_success_and_failure_by_call_id(self):
+        from tools.bash import resolve_bash_path
+
+        try:
+            resolve_bash_path()
+        except FileNotFoundError as exc:
+            self.skipTest(str(exc))
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory) / "project space"
+            workspace.mkdir()
+            (workspace / "note.txt").write_bytes("你好\n".encode())
+            status, stdout, stderr, requests = run_cli_prompt(
+                directory, "运行命令",
+                tool_response("bash", "ok", {"command": "cat note.txt", "timeout": 5}),
+                tool_response("bash", "failed", {"command": "printf diagnostic >&2; exit 7"}),
+                text_response("完成"),
+                cwd=workspace, options=("--tools", "bash"),
+            )
+        self.assertEqual((status, stdout, stderr), (0, "完成\n", ""))
+        definition, = requests[0]["tools"]
+        self.assertEqual(definition["function"]["name"], "bash")
+        parameters = definition["function"]["parameters"]
+        self.assertEqual(parameters["required"], ["command"])
+        self.assertEqual(parameters["properties"]["command"]["type"], "string")
+        self.assertEqual(parameters["properties"]["timeout"]["type"], "number")
+        self.assertEqual(requests[1]["messages"][-1], {
+            "role": "tool", "tool_call_id": "ok", "content": "Exit code: 0\nstdout:\n你好\nstderr:\n",
+        })
+        error = requests[2]["messages"][-1]
+        self.assertEqual(error["tool_call_id"], "failed")
+        self.assertIn("Exit code: 7\nstdout:\n\nstderr:\ndiagnostic", error["content"])

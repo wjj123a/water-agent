@@ -10,7 +10,7 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             tools, definitions = create_workspace_tools(directory)
 
-        expected = {"read", "ls", "find", "grep", "write", "edit", "powershell"}
+        expected = {"read", "ls", "find", "grep", "write", "edit", "powershell", "bash"}
         self.assertEqual(set(tools), expected)
         self.assertCountEqual([definition["name"] for definition in definitions], expected)
 

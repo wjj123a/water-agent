@@ -6,26 +6,26 @@ from shutil import which
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools import powershell
+from tools import powershell, shell
 from tools.output_accumulator import OutputResult
 
 
-class PowerShellStreamTests(unittest.IsolatedAsyncioTestCase):
+class ShellStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_read_stream_returns_empty_result_at_immediate_eof(self):
         stream = asyncio.StreamReader()
         stream.feed_eof()
-        self.assertEqual(await powershell._read_stream(stream), OutputResult("", False))
+        self.assertEqual(await shell._read_stream(stream), OutputResult("", False))
 
     async def test_read_stream_returns_finished_result_after_multiple_chunks(self):
         data = "你好\r\n".encode()
         stream = Mock(read=AsyncMock(side_effect=[data[:1], data[1:], b""]))
-        self.assertEqual(await powershell._read_stream(stream), OutputResult("你好", False))
+        self.assertEqual(await shell._read_stream(stream), OutputResult("你好", False))
 
     async def test_read_stream_finishes_and_propagates_read_error(self):
         stream = Mock(read=AsyncMock(side_effect=[b"ready", OSError("pipe closed")]))
-        with patch.object(powershell, "OutputAccumulator") as factory:
+        with patch.object(shell, "OutputAccumulator") as factory:
             with self.assertRaisesRegex(OSError, "pipe closed"):
-                await powershell._read_stream(stream)
+                await shell._read_stream(stream)
             factory.return_value.append.assert_called_once_with(b"ready")
             factory.return_value.finish.assert_called_once_with()
 
@@ -52,30 +52,30 @@ class PowerShellStreamTests(unittest.IsolatedAsyncioTestCase):
             wait=AsyncMock(return_value=0),
         )
         async with asyncio.timeout(3):
-            result = await powershell._collect_output(process)
+            result = await shell._collect_output(process)
         self.assertEqual(result, (OutputResult("你好", False), OutputResult("note", False)))
         process.wait.assert_awaited_once()
 
 
-class PowerShellFormatStreamTests(unittest.TestCase):
+class ShellFormatStreamTests(unittest.TestCase):
     def test_untruncated_text_is_unchanged(self):
         for text in ("", "你好\nready"):
             with self.subTest(text=text):
                 result = OutputResult(text=text, truncated=False)
-                self.assertEqual(powershell._format_stream(result), text)
+                self.assertEqual(shell._format_stream(result), text)
 
     def test_truncated_text_includes_the_log_path(self):
         path = Path("temp logs") / "water-agent-demo.log"
         result = OutputResult(text="ready", truncated=True, log_path=path)
         self.assertEqual(
-            powershell._format_stream(result),
+            shell._format_stream(result),
             f"ready\n[Output truncated. Full output: {path}]",
         )
 
     def test_truncated_text_includes_the_save_error(self):
         result = OutputResult(text="ready", truncated=True, error="disk full")
         self.assertEqual(
-            powershell._format_stream(result),
+            shell._format_stream(result),
             "ready\n[Output truncated. Could not save full output: disk full]",
         )
 

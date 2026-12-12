@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from agent.loop import run_agent
-from tools import powershell as powershell_module
+from tools import shell
 from tools.powershell import POWERSHELL_TOOL_DEFINITION, create_powershell_tool
 
 
@@ -247,7 +247,7 @@ class PowerShellCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def test_exited_process_is_not_targeted_by_pid(self):
         process = Mock(pid=4200, returncode=0)
         with patch("asyncio.create_subprocess_exec") as start:
-            await powershell_module._kill_process_tree(process)
+            await shell._kill_windows_tree(process)
         start.assert_not_called()
         process.kill.assert_not_called()
 
@@ -259,6 +259,6 @@ class PowerShellCleanupTests(unittest.IsolatedAsyncioTestCase):
                     start.side_effect = FileNotFoundError("taskkill.exe")
                 else:
                     start.return_value.wait.return_value = 1
-                await powershell_module._kill_process_tree(process)
+                await shell._kill_windows_tree(process)
                 start.assert_awaited_once()
                 process.kill.assert_called_once_with()
