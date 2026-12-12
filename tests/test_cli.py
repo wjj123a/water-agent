@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from app import run_prompt
 from main import main
 
 
@@ -41,11 +42,11 @@ def text_response(text):
     return SimpleNamespace(choices=[choice])
 
 
-def run_cli_prompt(workspace, prompt, *responses, cwd=None):
+def run_cli_prompt(workspace, prompt, *responses, cwd=None, options=()):
     create = AsyncMock(side_effect=responses)
     stdout = io.StringIO()
     stderr = io.StringIO()
-    argv = [prompt, "--model", "test-model"]
+    argv = [prompt, "--model", "test-model", *options]
     if cwd is not None:
         argv.extend(["--cwd", str(cwd)])
     env = {key: os.environ[key] for key in ("SystemRoot", "PATH") if key in os.environ}
@@ -55,6 +56,66 @@ def run_cli_prompt(workspace, prompt, *responses, cwd=None):
             status = main(argv, client_factory=make_client_factory(create))
     requests = [call.kwargs for call in create.await_args_list]
     return status, stdout.getvalue(), stderr.getvalue(), requests
+
+
+class CliToolSelectionTests(unittest.TestCase):
+    def test_default_keeps_all_workspace_tools(self):
+        with TemporaryDirectory() as directory:
+            status, _, _, requests = run_cli_prompt(directory, "你好", text_response("你好"))
+
+        self.assertEqual(status, 0)
+        self.assertCountEqual(
+            [tool["function"]["name"] for tool in requests[0]["tools"]],
+            ["read", "ls", "find", "grep", "write", "edit", "powershell"],
+        )
+
+    def test_tools_allows_read_but_blocks_unlisted_write(self):
+        with TemporaryDirectory() as directory:
+            note = Path(directory) / "note.txt"
+            note.write_text("原文", encoding="utf-8")
+            status, stdout, stderr, requests = run_cli_prompt(
+                directory, "读取 note.txt",
+                tool_response("read", "call-read", {"path": "note.txt"}),
+                tool_response("write", "call-write", {"path": "note.txt", "content": "改写"}),
+                text_response("读到了原文。"),
+                options=("--tools", "read,ls,grep"),
+            )
+            self.assertEqual(note.read_text(encoding="utf-8"), "原文")
+
+        self.assertEqual((status, stdout, stderr), (0, "读到了原文。\n", ""))
+        for request in requests:
+            names = [tool["function"]["name"] for tool in request["tools"]]
+            self.assertCountEqual(names, ["read", "ls", "grep"])
+        self.assertEqual(requests[1]["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-read", "content": "原文",
+        })
+        self.assertEqual(requests[2]["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-write", "content": "工具write未注册",
+        })
+
+    def test_cli_passes_a_list_of_complete_names_to_run_prompt(self):
+        with TemporaryDirectory() as directory, patch("main.run_prompt", wraps=run_prompt) as run:
+            run_cli_prompt(
+                directory, "读取文件", text_response("完成"), options=("--tools", "read, ls,grep"),
+            )
+        self.assertEqual(run.await_args.kwargs["enabled_tools"], ["read", "ls", "grep"])
+
+    def test_no_tools_omits_definitions_and_blocks_execution(self):
+        with TemporaryDirectory() as directory:
+            status, stdout, stderr, requests = run_cli_prompt(
+                directory, "你好",
+                tool_response("write", "call-write", {"path": "note.txt", "content": "新内容"}),
+                text_response("未写入。"),
+                options=("--no-tools",),
+            )
+            self.assertFalse((Path(directory) / "note.txt").exists())
+
+        self.assertEqual((status, stdout, stderr), (0, "未写入。\n", ""))
+        for request in requests:
+            self.assertNotIn("tools", request)
+        self.assertEqual(requests[1]["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-write", "content": "工具write未注册",
+        })
 
 
 class CliTests(unittest.TestCase):
@@ -455,3 +516,29 @@ class PowerShellCliTests(unittest.TestCase):
         self.assertEqual(result["role"], "tool")
         self.assertEqual(result["tool_call_id"], "call-failed")
         self.assertIn("Exit code: 7\nstdout:\n\nstderr:\ndiagnostic", result["content"])
+
+
+class CliToolValidationTests(unittest.TestCase):
+    def test_model_can_correct_invalid_write_after_validation_error(self):
+        with TemporaryDirectory() as directory:
+            status, stdout, stderr, requests = run_cli_prompt(
+                directory, "写入 note.txt",
+                tool_response("write", "call-bad", {"path": "note.txt", "content": 42}),
+                tool_response("write", "call-good", {"path": "note.txt", "content": "你好"}),
+                text_response("写入成功。"),
+                options=("--tools", "write"),
+            )
+            self.assertEqual((Path(directory) / "note.txt").read_text(encoding="utf-8"), "你好")
+
+        self.assertEqual((status, stdout, stderr), (0, "写入成功。\n", ""))
+        first, second, third = requests
+        self.assertEqual([tool["function"]["name"] for tool in first["tools"]], ["write"])
+        error = second["messages"][-1]
+        self.assertEqual(error["role"], "tool")
+        self.assertEqual(error["tool_call_id"], "call-bad")
+        for part in ("write", "content", "string"):
+            self.assertIn(part, error["content"])
+        self.assertEqual(third["messages"][:3], second["messages"])
+        self.assertEqual(third["messages"][-1], {
+            "role": "tool", "tool_call_id": "call-good", "content": "Successfully wrote to note.txt",
+        })

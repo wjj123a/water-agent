@@ -4,6 +4,8 @@ from collections import deque
 from copy import deepcopy
 
 from agent.loop import run_agent
+from tools.edit import EDIT_TOOL_DEFINITION
+from tools.write import WRITE_TOOL_DEFINITION
 
 
 class ScriptedModel:
@@ -311,3 +313,60 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(model.requests, [[user], [user, assistant, *results]])
         self.assertEqual(history, [user, assistant, *results, final])
+
+
+class AgentToolValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_call_is_skipped_without_blocking_valid_sibling(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "写入文件。"}]}
+        assistant = {"role": "assistant", "content": [
+            {"type": "tool_call", "id": "call-bad", "name": "write",
+             "arguments": {"path": "note.txt", "content": 42}},
+            {"type": "tool_call", "id": "call-good", "name": "write",
+             "arguments": {"path": "note.txt", "content": "你好"}},
+        ]}
+        final = {"role": "assistant", "content": [{"type": "text", "text": "已处理。"}]}
+
+        for mode in ("sequential", "parallel"):
+            with self.subTest(mode=mode):
+                writes = []
+
+                async def write(path, content):
+                    writes.append((path, content))
+                    return [{"type": "text", "text": "ok"}]
+
+                model = ScriptedModel(assistant, final)
+                history = await run_agent(
+                    [user], model, {"write": write},
+                    tool_execution=mode, tool_definitions=[WRITE_TOOL_DEFINITION],
+                )
+
+                self.assertEqual(writes, [("note.txt", "你好")])
+                bad, good = history[2:4]
+                self.assertEqual(bad["tool_call_id"], "call-bad")
+                self.assertTrue(bad["is_error"])
+                for part in ("write", "content", "string"):
+                    self.assertIn(part, bad["content"][0]["text"])
+                self.assertEqual(good["tool_call_id"], "call-good")
+                self.assertFalse(good["is_error"])
+                self.assertEqual(good["content"], [{"type": "text", "text": "ok"}])
+                self.assertEqual(model.requests, [[user], [user, assistant, bad, good]])
+
+    async def test_tool_receives_validated_copy_of_nested_arguments(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "修改文件。"}]}
+        call = {
+            "type": "tool_call", "id": "call-edit", "name": "edit",
+            "arguments": {"path": "note.txt", "edits": [{"oldText": "草稿", "newText": "完成"}]},
+        }
+        assistant = {"role": "assistant", "content": [call]}
+        original = deepcopy(assistant)
+        model = ScriptedModel(assistant, {"role": "assistant", "content": [{"type": "text", "text": "完成。"}]})
+
+        async def edit(path, edits):
+            edits.clear()
+            return [{"type": "text", "text": "ok"}]
+
+        history = await run_agent([user], model, {"edit": edit}, tool_definitions=[EDIT_TOOL_DEFINITION])
+
+        self.assertFalse(history[2]["is_error"])
+        self.assertEqual(history[1], original)
+        self.assertEqual(model.requests[1][1], original)

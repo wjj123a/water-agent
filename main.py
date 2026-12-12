@@ -12,6 +12,25 @@ def main(argv=None, *, client_factory=None) -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--base-url")
     parser.add_argument("--cwd")
+    group = parser.add_mutually_exclusive_group()
+
+    group.add_argument(
+        "--tools",
+        "--enable-tools",
+        dest="enabled_tools",
+        type=lambda value: [
+            name.strip()
+            for name in value.split(",")
+            if name.strip()
+        ],
+    )
+
+    group.add_argument(
+        "--no-tools",
+        dest="enabled_tools",
+        action="store_const",
+        const=[],
+    )
     args = parser.parse_args(argv)
 
     if client_factory is None:
@@ -27,6 +46,7 @@ def main(argv=None, *, client_factory=None) -> int:
                 client_factory=client_factory,
                 base_url=args.base_url,
                 cwd=Path.cwd() if args.cwd is None else args.cwd,
+                enabled_tools=args.enabled_tools,
             )
         )
     except RuntimeError as error:
