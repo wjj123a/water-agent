@@ -1,10 +1,14 @@
 import asyncio
 import os
 import unittest
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from app import run_prompt
+from resources import render_project_context
 
 
 def make_client(create):
@@ -38,6 +42,47 @@ class RunPromptTests(unittest.IsolatedAsyncioTestCase):
         ])
         client.close.assert_awaited_once()
 
+    async def test_empty_context_keeps_user_first(self):
+        reply = SimpleNamespace(content="完成", tool_calls=None)
+        choice = SimpleNamespace(message=reply, finish_reason="stop")
+        create = AsyncMock(return_value=SimpleNamespace(choices=[choice]))
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}):
+            history = await run_prompt(
+                "检查代码", "test-model", client_factory=Mock(return_value=make_client(create)),
+                system_prompt=render_project_context([]),
+            )
+        self.assertEqual(create.await_args.kwargs["messages"], [{"role": "user", "content": "检查代码"}])
+        self.assertEqual([m["role"] for m in history], ["user", "assistant"])
+
+    async def test_project_context_is_first_and_only_once_across_tool_calls(self):
+        prompt = render_project_context([{"path": "F:/work/AGENTS.md", "content": "先跑测试"}])
+        call = SimpleNamespace(
+            id="call-read", function=SimpleNamespace(name="read", arguments='{"path":"note.txt"}'),
+        )
+        first = SimpleNamespace(content=None, tool_calls=[call])
+        last = SimpleNamespace(content="完成", tool_calls=None)
+        create = AsyncMock(side_effect=[
+            SimpleNamespace(choices=[SimpleNamespace(message=first, finish_reason="tool_calls")]),
+            SimpleNamespace(choices=[SimpleNamespace(message=last, finish_reason="stop")]),
+        ])
+        with TemporaryDirectory() as cwd, patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}):
+            (Path(cwd) / "note.txt").write_text("笔记", encoding="utf-8")
+            history = await run_prompt(
+                "检查代码", "test-model", client_factory=Mock(return_value=make_client(create)),
+                system_prompt=prompt, cwd=cwd, enabled_tools=["read"],
+            )
+
+        self.assertEqual(history[0], {"role": "system", "content": [{"type": "text", "text": prompt}]})
+        self.assertEqual(history[-1]["content"][0]["text"], "完成")
+        initial, followup = [item.kwargs["messages"] for item in create.await_args_list]
+        self.assertEqual(initial, [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": "检查代码"},
+        ])
+        self.assertEqual(followup[:2], initial)
+        self.assertEqual([m["role"] for m in followup], ["system", "user", "assistant", "tool"])
+        self.assertEqual(followup[-1]["content"], "笔记")
+
     async def test_closes_client_when_run_is_cancelled(self):
         create = AsyncMock(side_effect=asyncio.CancelledError())
         client = make_client(create)
@@ -49,3 +94,65 @@ class RunPromptTests(unittest.IsolatedAsyncioTestCase):
 
         create.assert_awaited_once()
         client.close.assert_awaited_once()
+
+
+class RunPromptImageTests(unittest.IsolatedAsyncioTestCase):
+    async def run_with_images(self, images):
+        client = make_client(AsyncMock())
+        model = AsyncMock(return_value={
+            "role": "assistant", "content": [{"type": "text", "text": "完成"}], "stop_reason": "stop",
+        })
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}), patch("app.OpenAIChatModel", return_value=model):
+            history = await run_prompt(
+                "看图", "test-model", client_factory=Mock(return_value=client),
+                system_prompt="简短回答", images=images,
+            )
+        client.close.assert_awaited_once()
+        return history
+
+    async def test_images_follow_text_without_changing_system_or_input(self):
+        gif = {"type": "image", "mime_type": "image/gif", "data": "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}
+        png = {"type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo="}
+        for images in ([gif], [gif, png]):
+            with self.subTest(count=len(images)):
+                expected = deepcopy(images)
+                system, user, assistant = await self.run_with_images(images)
+                self.assertEqual(system, {"role": "system", "content": [{"type": "text", "text": "简短回答"}]})
+                self.assertEqual(user, {"role": "user", "content": [{"type": "text", "text": "看图"}, *expected]})
+                self.assertEqual(images, expected)
+                self.assertEqual(assistant["role"], "assistant")
+
+    async def test_none_and_empty_images_keep_text_only_user_message(self):
+        for images in (None, []):
+            with self.subTest(images=images):
+                history = await self.run_with_images(images)
+                self.assertEqual(history[1], {"role": "user", "content": [{"type": "text", "text": "看图"}]})
+
+    async def test_image_survives_openai_tool_round_trip(self):
+        data = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
+        image = {"type": "image", "mime_type": "image/gif", "data": data}
+        call = SimpleNamespace(id="read-1", function=SimpleNamespace(name="read", arguments='{"path":"note.txt"}'))
+        first = SimpleNamespace(content=None, tool_calls=[call])
+        last = SimpleNamespace(content="完成", tool_calls=None)
+        create = AsyncMock(side_effect=[
+            SimpleNamespace(choices=[SimpleNamespace(message=first, finish_reason="tool_calls")]),
+            SimpleNamespace(choices=[SimpleNamespace(message=last, finish_reason="stop")]),
+        ])
+        with TemporaryDirectory() as cwd, patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}):
+            (Path(cwd) / "note.txt").write_text("说明", encoding="utf-8")
+            history = await run_prompt(
+                "看图", "test-model", client_factory=Mock(return_value=make_client(create)),
+                cwd=cwd, enabled_tools=["read"], system_prompt="简短回答", images=[image],
+            )
+
+        initial, followup = [item.kwargs["messages"] for item in create.await_args_list]
+        self.assertEqual(initial, [
+            {"role": "system", "content": "简短回答"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "看图"},
+                {"type": "image_url", "image_url": {"url": f"data:image/gif;base64,{data}"}},
+            ]},
+        ])
+        self.assertEqual(followup[:2], initial)
+        self.assertEqual(followup[-1], {"role": "tool", "tool_call_id": "read-1", "content": "说明"})
+        self.assertEqual(history[1]["content"][1], image)

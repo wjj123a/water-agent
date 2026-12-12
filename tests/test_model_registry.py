@@ -43,3 +43,40 @@ class ModelRegistryTests(unittest.IsolatedAsyncioTestCase):
                     registry.get_model(provider, model_name)
                 self.assertIn(provider, str(error.exception))
                 self.assertIn(model_name, str(error.exception))
+
+    def test_image_capability_is_scoped_to_provider_and_model(self):
+        registry = ModelRegistry()
+        vision = AsyncMock()
+        inputs = ["text", "image"]
+        registry.register("openai", "demo", vision, input=inputs)
+        registry.register("local", "demo", AsyncMock())
+        registry.register("openai", "other", AsyncMock(), input=["text"])
+        inputs.clear()
+
+        self.assertTrue(registry.supports_images("openai", "demo"))
+        self.assertIs(registry.get_model("openai", "demo", require_images=True), vision)
+        self.assertFalse(registry.supports_images("openai", "other"))
+        self.assertFalse(registry.supports_images("local", "demo"))
+        with self.assertRaises(KeyError):
+            registry.supports_images("local", "missing")
+
+    def test_reregister_replaces_both_adapter_and_capabilities(self):
+        registry = ModelRegistry()
+        registry.register("openai", "demo", AsyncMock(), input=["text", "image"])
+        replacement = AsyncMock()
+        registry.register("openai", "demo", replacement)
+        self.assertIs(registry.get_model("openai", "demo"), replacement)
+        self.assertFalse(registry.supports_images("openai", "demo"))
+        with self.assertRaisesRegex(ValueError, "demo.*图片"):
+            registry.get_model("openai", "demo", require_images=True)
+        replacement.assert_not_called()
+
+    def test_invalid_input_keeps_previous_registration(self):
+        registry = ModelRegistry()
+        original = AsyncMock()
+        registry.register("local", "demo", original)
+        for value in (None, [], "text,image", ["image"], ["text", "audio"], ["text", 1]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    registry.register("local", "demo", AsyncMock(), input=value)
+                self.assertIs(registry.get_model("local", "demo"), original)

@@ -364,3 +364,50 @@ class OpenAIChatModelTests(unittest.IsolatedAsyncioTestCase):
             "stop_reason": "error",
             "error_message": "stream disconnected",
         }])
+
+
+class OpenAIImageMessageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interleaved_text_and_images_keep_order_and_raw_base64(self):
+        client, create = make_client(completion("完成", "stop"))
+        adapter = OpenAIChatModel(client, "test-model")
+        user = {"role": "user", "content": [
+            {"type": "text", "text": "第一张"},
+            {"type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo="},
+            {"type": "text", "text": "第二张"},
+            {"type": "image", "mime_type": "image/jpeg", "data": "/9j/4A=="},
+        ]}
+        original = json.dumps(user)
+        await adapter([user])
+
+        self.assertEqual(create.await_args.kwargs["messages"], [{"role": "user", "content": [
+            {"type": "text", "text": "第一张"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "text", "text": "第二张"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4A=="}},
+        ]}])
+        self.assertEqual(json.dumps(user), original)
+
+    async def test_image_only_stream_omits_empty_text(self):
+        client, create = make_client(stream_chunks(text_chunk("完成", finish_reason="stop")))
+        adapter = OpenAIChatModel(client, "test-model", stream=True)
+        await adapter([{"role": "user", "content": [
+            {"type": "text", "text": ""},
+            {"type": "image", "mime_type": "image/gif", "data": "R0lGODlh"},
+        ]}])
+        request = create.await_args.kwargs
+        self.assertTrue(request["stream"])
+        self.assertEqual(request["messages"], [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/gif;base64,R0lGODlh"}},
+        ]}])
+
+    async def test_incomplete_image_is_reported_before_sending(self):
+        for field in ("mime_type", "data"):
+            with self.subTest(field=field):
+                client, create = make_client()
+                adapter = OpenAIChatModel(client, "test-model")
+                image = {"type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo="}
+                del image[field]
+                reply = await adapter([{"role": "user", "content": [image]}])
+                create.assert_not_awaited()
+                self.assertEqual(reply["stop_reason"], "error")
+                self.assertIn(field, reply["error_message"])

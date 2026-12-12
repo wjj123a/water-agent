@@ -16,10 +16,7 @@ class OpenAIChatModel:
         self.stream = stream
 
     async def __call__(self, messages):
-        request = {
-            "model": self.model_name,
-            "messages": [encode_message(message) for message in messages],
-        }
+        request = {"model": self.model_name}
 
         if self.tool_definitions:
             request["tools"] = [
@@ -33,6 +30,7 @@ class OpenAIChatModel:
             request["stream"] = True
             request["stream_options"] = {"include_usage": True}
         try:
+            request["messages"] = [encode_message(message) for message in messages]
             response = await self.client.chat.completions.create(**request)
         except Exception as e:
             return build_model_error(e, text="", usage=None)
@@ -111,8 +109,11 @@ async def collect_text_stream(response):
 
 def encode_message(message):
     role = message["role"]
-    text = "".join(block["text"] for block in message["content"] if block["type"] == "text")
+    blocks = message["content"]
+    if role == "user" and any(block["type"] == "image" for block in blocks):
+        return {"role": role, "content": _encode_multimodal_content(blocks)}
 
+    text = "".join(block["text"] for block in blocks if block["type"] == "text")
     if role == "tool_result":
         return {
             "role": "tool",
@@ -120,7 +121,7 @@ def encode_message(message):
             "content": text,
         }
     encoded = {"role": role, "content": text}
-    calls = [block for block in message["content"] if block["type"] == "tool_call"]
+    calls = [block for block in blocks if block["type"] == "tool_call"]
     if calls:
         encoded["content"] = text or None
         encoded["tool_calls"] = [
@@ -135,6 +136,27 @@ def encode_message(message):
             for call in calls
         ]
     return encoded
+
+
+def _encode_multimodal_content(blocks):
+    """按原始顺序保留文本，将内部图片块转换成 Chat Completions 的数据 URL。"""
+    parts = []
+    for block in blocks:
+        if block["type"] == "text":
+            if block["text"]:
+                parts.append({"type": "text", "text": block["text"]})
+        elif block["type"] == "image":
+            mime_type = block.get("mime_type")
+            data = block.get("data")
+            if not isinstance(mime_type, str) or not mime_type.startswith("image/"):
+                raise ValueError("图片块缺少有效的 mime_type")
+            if not isinstance(data, str) or not data:
+                raise ValueError("图片块缺少非空的 Base64 字符串 data")
+            parts.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime_type};base64,{data}"},
+            })
+    return parts
 
 
 def build_assistant_message(content, stop_reason, usage=None):

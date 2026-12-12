@@ -1,0 +1,62 @@
+import base64
+from struct import unpack_from
+
+
+def detect_image_mime_type(data: bytes) -> str | None:
+    """根据文件头识别图片类型，不校验整张图片能否解码。"""
+    if data.startswith(b"\xff\xd8\xff"):
+        # JPEG-LS 与 JPEG 共享前三个字节。
+        return None if data.startswith(b"\xff\xd8\xff\xf7") else "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+        return None if _has_animation_control(data) else "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM") and _has_bmp_header(data):
+        return "image/bmp"
+    return None
+
+
+def _has_animation_control(data: bytes) -> bool:
+    # 跳过 8 字节 PNG 签名。每个块由长度、类型、正文、校验码组成。
+    offset = 8
+    while offset + 8 <= len(data):
+        length, kind = unpack_from(">I4s", data, offset)
+        if kind == b"acTL":
+            return True
+        if kind == b"IDAT":
+            break
+        offset += 12 + length
+    return False
+
+
+def _has_bmp_header(data: bytes) -> bool:
+    if len(data) < 26:
+        return False
+    file_size = int.from_bytes(data[2:6], "little")
+    pixel_offset, header_size = unpack_from("<II", data, 10)
+    if pixel_offset < 14 + header_size:
+        return False
+    if file_size and pixel_offset >= file_size:
+        return False
+
+    # 旧版和新版 BMP 的宽高字段长度不同，色彩平面数与位深的位置也不同。
+    if header_size == 12:
+        planes, bits = unpack_from("<HH", data, 22)
+    elif 40 <= header_size <= 124 and len(data) >= 30:
+        planes, bits = unpack_from("<HH", data, 26)
+    else:
+        return False
+    return planes == 1 and bits in (1, 4, 8, 16, 24, 32)
+
+
+def build_image_block(
+    data: bytes,
+    mime_type: str,
+) -> dict[str, str]:
+    return {
+        "type": "image",
+        "mime_type": mime_type,
+        "data": base64.b64encode(data).decode("ascii"),
+    }

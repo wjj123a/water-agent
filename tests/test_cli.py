@@ -22,6 +22,11 @@ def make_client_factory(create):
     return Mock(return_value=client)
 
 
+def setUpModule():
+    home = Path(unittest.enterModuleContext(TemporaryDirectory()))
+    unittest.enterModuleContext(patch.object(Path, "home", return_value=home))
+
+
 def tool_response(name, call_id, arguments):
     tool_call = SimpleNamespace(
         id=call_id,
@@ -125,7 +130,7 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
 
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
+        with chdir(Path.home()), patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 status = main(
                     ["Say hello.", "--model", "test-model", "--base-url", "https://example.invalid/v1"],
@@ -147,7 +152,7 @@ class CliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
 
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
+        with chdir(Path.home()), patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
             with redirect_stdout(stdout), redirect_stderr(stderr):
                 status = main(["Say hello.", "--model", "test-model"], client_factory=factory)
 
@@ -661,3 +666,168 @@ class BashCliTests(unittest.TestCase):
         error = requests[2]["messages"][-1]
         self.assertEqual(error["tool_call_id"], "failed")
         self.assertIn("Exit code: 7\nstdout:\n\nstderr:\ndiagnostic", error["content"])
+
+
+class CliSettingsTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(Path, "home", return_value=root / "home"))
+        self.enterContext(patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}))
+        user = Path.home() / ".water_agent"
+        user.mkdir(parents=True)
+        self.trust = user / "trust.json"
+        self.user = user / "settings.json"
+        self.cwd = root / "work" / "app"
+        self.project = self.cwd / ".water_agent" / "settings.json"
+        self.project.parent.mkdir(parents=True)
+        self.create = AsyncMock(return_value=text_response("完成"))
+        self.factory = make_client_factory(self.create)
+
+    def invoke(self, *options):
+        argv = ["你好", "--cwd", str(self.cwd), *options]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = main(argv, client_factory=self.factory)
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_inherits_user_url_project_model_and_cli_no_tools(self):
+        self.user.write_text('{"model_name":"user","base_url":"https://example.invalid/v1"}', encoding="utf-8")
+        self.trust.write_text(json.dumps({str(self.cwd.parent): True}), encoding="utf-8")
+        self.project.write_text('{"model_name":"project","enabled_tools":["read"]}', encoding="utf-8")
+
+        self.assertEqual(self.invoke("--no-tools"), (0, "完成\n", ""))
+        self.factory.assert_called_once_with(api_key="fake-key", base_url="https://example.invalid/v1")
+        request = self.create.await_args.kwargs
+        self.assertEqual(request["model"], "project")
+        self.assertNotIn("tools", request)
+
+    def test_default_cwd_uses_trusted_project_tool_list(self):
+        self.trust.write_text(json.dumps({str(self.cwd): True}), encoding="utf-8")
+        self.user.write_text('{"model_name":"user","enabled_tools":["ls"]}', encoding="utf-8")
+        self.project.write_text('{"enabled_tools":["read"]}', encoding="utf-8")
+        with chdir(self.cwd), redirect_stdout(io.StringIO()):
+            status = main(["你好"], client_factory=self.factory)
+        self.assertEqual(status, 0)
+        request = self.create.await_args.kwargs
+        self.assertEqual(request["model"], "user")
+        self.assertEqual([t["function"]["name"] for t in request["tools"]], ["read"])
+
+    def test_cli_overrides_trusted_settings(self):
+        self.trust.write_text(json.dumps({str(self.cwd): True}), encoding="utf-8")
+        self.project.write_text(
+            '{"model_name":"project","base_url":"https://project.invalid","enabled_tools":["read"]}',
+            encoding="utf-8",
+        )
+        result = self.invoke("--model", "cli", "--base-url", "https://cli.invalid", "--tools", "ls")
+        self.assertEqual(result, (0, "完成\n", ""))
+        self.factory.assert_called_once_with(api_key="fake-key", base_url="https://cli.invalid")
+        request = self.create.await_args.kwargs
+        self.assertEqual(request["model"], "cli")
+        self.assertEqual([t["function"]["name"] for t in request["tools"]], ["ls"])
+
+    def test_untrusted_project_is_skipped_before_parsing(self):
+        self.user.write_text('{"model_name":"user","enabled_tools":["read"]}', encoding="utf-8")
+        self.project.write_text("{broken", encoding="utf-8")
+        for records in ({}, {str(self.cwd.parent): True, str(self.cwd): False}):
+            with self.subTest(records=records):
+                self.trust.write_text(json.dumps(records), encoding="utf-8")
+                self.assertEqual(self.invoke(), (0, "完成\n", ""))
+                request = self.create.await_args.kwargs
+                self.assertEqual(request["model"], "user")
+                self.assertEqual([t["function"]["name"] for t in request["tools"]], ["read"])
+
+    def test_override_applies_only_to_this_invocation(self):
+        self.user.write_text('{"model_name":"user"}', encoding="utf-8")
+        self.project.write_text('{"model_name":"project"}', encoding="utf-8")
+        for saved, flag, expected in ((False, "--approve", "project"), (True, "--no-approve", "user")):
+            with self.subTest(flag=flag):
+                content = json.dumps({str(self.cwd): saved})
+                self.trust.write_text(content, encoding="utf-8")
+                self.assertEqual(self.invoke(flag), (0, "完成\n", ""))
+                self.assertEqual(self.create.await_args.kwargs["model"], expected)
+                self.assertEqual(self.trust.read_text(encoding="utf-8"), content)
+
+    def test_conflicting_trust_flags_are_rejected(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.invoke("--model", "cli", "--approve", "--no-approve")
+        self.assertEqual(caught.exception.code, 2)
+        self.factory.assert_not_called()
+
+    def test_missing_or_blank_model_stops_before_client_creation(self):
+        for options in ((), ("--model", "  ")):
+            with self.subTest(options=options):
+                status, stdout, stderr = self.invoke(*options)
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn("--model", stderr)
+                self.factory.assert_not_called()
+
+    def test_invalid_files_report_path_before_client_creation(self):
+        for path in (self.trust, self.user, self.project):
+            with self.subTest(path=path):
+                self.trust.write_text(json.dumps({str(self.cwd): True}), encoding="utf-8")
+                self.user.write_text("{}", encoding="utf-8")
+                path.write_text("{broken", encoding="utf-8")
+                status, stdout, stderr = self.invoke("--model", "cli")
+                self.assertEqual((status, stdout), (1, ""))
+                self.assertIn(str(path), stderr)
+                self.factory.assert_not_called()
+
+    def test_cli_context_is_one_system_message_before_original_prompt(self):
+        (self.user.parent / "AGENTS.md").write_text("全局规范", encoding="utf-8")
+        (self.cwd.parent / "AGENTS.md").write_text("项目规范", encoding="utf-8")
+        (self.cwd / "AGENTS.md").write_text("模块规范", encoding="utf-8")
+
+        self.assertEqual(self.invoke("--model", "test-model"), (0, "完成\n", ""))
+        messages = self.create.await_args.kwargs["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        self.assertEqual(messages[1], {"role": "user", "content": "你好"})
+        text = messages[0]["content"]
+        self.assertLess(text.index("全局规范"), text.index("项目规范"))
+        self.assertLess(text.index("项目规范"), text.index("模块规范"))
+
+    def test_cli_context_missing_keeps_original_user_message(self):
+        self.assertEqual(self.invoke("--model", "test-model"), (0, "完成\n", ""))
+        self.assertEqual(self.create.await_args.kwargs["messages"], [{"role": "user", "content": "你好"}])
+
+    def test_cli_attachments_keep_order_and_separate_system_message(self):
+        first = self.cwd / "项目 说明.txt"
+        second = self.cwd / "b.txt"
+        first.write_text("第一份", encoding="utf-8")
+        second.write_text("第二份", encoding="utf-8")
+        (self.cwd / "AGENTS.md").write_text("项目规范", encoding="utf-8")
+
+        result = self.invoke("@项目 说明.txt", "--model", "test-model", "@b.txt")
+        self.assertEqual(result, (0, "完成\n", ""))
+        system, user = self.create.await_args.kwargs["messages"]
+        self.assertEqual(system["role"], "system")
+        self.assertIn("项目规范", system["content"])
+        self.assertEqual(user, {
+            "role": "user",
+            "content": (
+                f'<file name="{first.as_posix()}">\n第一份\n</file>\n'
+                f'<file name="{second.as_posix()}">\n第二份\n</file>\n你好'
+            ),
+        })
+
+    def test_cli_attachments_missing_file_stops_before_client_creation(self):
+        (self.cwd / "good.txt").write_text("可读", encoding="utf-8")
+        status, stdout, stderr = self.invoke("--model", "test-model", "@good.txt", "@missing.txt")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn(str(self.cwd / "missing.txt"), stderr)
+        self.factory.assert_not_called()
+
+    def test_cli_attachments_reject_missing_prefix_or_empty_path(self):
+        for invalid in ("note.txt", "@"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(SystemExit) as caught:
+                    self.invoke("--model", "test-model", invalid)
+                self.assertEqual(caught.exception.code, 2)
+                self.factory.assert_not_called()
+
+    def test_cli_attachments_do_not_drop_images_on_text_only_path(self):
+        (self.cwd / "note.txt").write_text("附注", encoding="utf-8")
+        (self.cwd / "photo.gif").write_bytes(b"GIF89a")
+        status, stdout, stderr = self.invoke("--model", "test-model", "@note.txt", "@photo.gif")
+        self.assertEqual((status, stdout), (1, ""))
+        self.assertIn("图片", stderr)
+        self.factory.assert_not_called()
