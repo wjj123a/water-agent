@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 from water_agent.agent_session import AgentSession
 from water_agent.modes import interactive
+from water_agent.modes.events import EventDispatcher
 
 
 def reply(*parts):
@@ -12,6 +13,24 @@ def reply(*parts):
         "role": "assistant",
         "content": [{"type": "text", "text": part} for part in parts],
     }
+
+
+class EventDispatcherTests(unittest.TestCase):
+    def test_routes_only_to_the_registered_handler_and_ignores_other_events(self):
+        text, tools = [], []
+        dispatch = EventDispatcher({
+            "text_delta": text.append,
+            "tool_execution_start": tools.append,
+        })
+        delta = {"type": "text_delta", "delta": "你好"}
+        start = {"type": "tool_execution_start", "tool_call_id": "read-1", "tool_name": "read"}
+
+        dispatch(delta)
+        dispatch(start)
+        dispatch({"type": "message_end"})
+
+        self.assertEqual(text, [delta])
+        self.assertEqual(tools, [start])
 
 
 class InteractiveTests(unittest.IsolatedAsyncioTestCase):
@@ -75,3 +94,41 @@ class InteractiveTests(unittest.IsolatedAsyncioTestCase):
         read = Mock(side_effect=["你好"])
         with self.assertRaises(asyncio.CancelledError):
             await interactive.run_interactive(session, read_line=read, write_line=self.fail)
+
+    async def test_cancelled_tool_shows_status_before_propagating_cancellation(self):
+        outputs = []
+        seen_at_start = []
+
+        async def read(path):
+            seen_at_start.extend(outputs)
+            raise asyncio.CancelledError()
+
+        model = AsyncMock(return_value={"role": "assistant", "content": [{
+            "type": "tool_call", "id": "read-1", "name": "read", "arguments": {"path": "note.txt"},
+        }]})
+        session = AgentSession(model, {"read": read})
+        with self.assertRaises(asyncio.CancelledError):
+            await interactive.run_interactive(
+                session, read_line=Mock(side_effect=["读文件"]), write_line=outputs.append,
+            )
+        self.assertEqual(seen_at_start, ["[执行中] read"])
+        self.assertEqual(outputs, ["[执行中] read", "[已取消] read"])
+
+    async def test_tool_only_message_has_no_empty_agent_prefix(self):
+        outputs = []
+        call = {"type": "tool_call", "name": "read", "id": "r1", "arguments": {"path": "note.txt"}}
+
+        async def model(history, *, on_text_delta):
+            if history[-1]["role"] == "user":
+                return {"role": "assistant", "content": [call]}
+            on_text_delta("完成")
+            return reply("完成")
+
+        read = AsyncMock(return_value=[{"type": "text", "text": "文件正文"}])
+        await interactive.run_interactive(
+            AgentSession(model, {"read": read}),
+            read_line=Mock(side_effect=["读文件", "/exit"]),
+            write_line=lambda line: outputs.append(line + "\n"),
+            write_chunk=outputs.append,
+        )
+        self.assertEqual("".join(outputs), "[执行中] read\n[已完成] read\nAgent：完成\n")

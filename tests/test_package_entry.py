@@ -22,6 +22,9 @@ class PackageEntryTests(unittest.TestCase):
         self.assertIn("python -m water_agent", result.stdout)
         self.assertIn("--model", result.stdout)
         self.assertIn("--cwd", result.stdout)
+        self.assertIn("--interactive", result.stdout)
+        self.assertIn("--stream", result.stdout)
+        self.assertIn("--no-stream", result.stdout)
 
     def test_missing_prompt_is_a_usage_error(self):
         result = run_package()

@@ -1002,3 +1002,195 @@ class CliSettingsTests(unittest.TestCase):
         system, user = self.create.await_args.kwargs["messages"]
         self.assertEqual(system["content"], "用户基础\n\n<addendum>\n用户补充\n</addendum>")
         self.assertEqual(user["content"], "你好")
+
+
+def stream_chunk(text=None, *, tool_calls=None, finish=None):
+    delta = SimpleNamespace(content=text, tool_calls=tool_calls)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish)])
+
+
+async def stream_response(*texts):
+    for text in texts:
+        yield stream_chunk(text)
+    yield stream_chunk(finish="stop")
+
+
+class CliInteractiveTests(unittest.TestCase):
+    def setUp(self):
+        self.cwd = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}))
+        self.create = AsyncMock()
+        self.factory = make_client_factory(self.create)
+        self.stdout = self.enterContext(redirect_stdout(io.StringIO()))
+        self.stderr = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def invoke(self, lines, *args):
+        with patch.object(sys, "stdin", io.StringIO(lines)):
+            return main(
+                ["--interactive", "--cwd", str(self.cwd), *args],
+                client_factory=self.factory,
+            )
+
+    def test_two_turns_share_project_settings_history_and_client(self):
+        project = self.cwd / ".water_agent"
+        project.mkdir()
+        (project / "settings.json").write_text(
+            json.dumps({"model_name": "demo", "base_url": "https://example.invalid/v1"}),
+            encoding="utf-8",
+        )
+        self.create.side_effect = [text_response("记住了。"), text_response("小明。")]
+        status = self.invoke(
+            "我叫小明\n我叫什么？\n/exit\n",
+            "--approve", "--no-tools", "--system-prompt", "简短回答", "-nc", "--no-stream",
+        )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(self.stderr.getvalue(), "")
+        self.factory.assert_called_once_with(api_key="fake-key", base_url="https://example.invalid/v1")
+        self.factory.return_value.close.assert_awaited_once()
+        first, second = [call.kwargs for call in self.create.await_args_list]
+        self.assertEqual(first, {"model": "demo", "messages": [
+            {"role": "system", "content": "简短回答"},
+            {"role": "user", "content": "我叫小明"},
+        ]})
+        self.assertEqual(second["messages"], [
+            *first["messages"],
+            {"role": "assistant", "content": "记住了。"},
+            {"role": "user", "content": "我叫什么？"},
+        ])
+        self.assertEqual(self.stdout.getvalue().count("Agent：记住了。"), 1)
+        self.assertEqual(self.stdout.getvalue().count("Agent：小明。"), 1)
+
+    def test_eof_closes_session_without_a_model_request(self):
+        self.assertEqual(self.invoke("", "--model", "demo"), 0)
+        self.create.assert_not_awaited()
+        self.factory.return_value.close.assert_awaited_once()
+
+    def test_follow_up_keeps_workspace_tool_result(self):
+        async def read_request():
+            yield stream_chunk("我先读取。")
+            function = SimpleNamespace(name="read", arguments='{"path":"note.txt"}')
+            call = SimpleNamespace(index=0, id="read-1", function=function)
+            yield stream_chunk(tool_calls=[call], finish="tool_calls")
+
+        (self.cwd / "note.txt").write_text("蓝色", encoding="utf-8")
+        self.create.side_effect = [
+            read_request(),
+            stream_response("读到了", "蓝色。"),
+            stream_response("蓝色。"),
+        ]
+        status = self.invoke(
+            "读 note.txt\n刚才读到了什么？\n/exit\n", "--model", "demo", "--tools", "read", "-nc",
+        )
+        self.assertEqual(status, 0)
+        first, after_read, follow_up = [call.kwargs for call in self.create.await_args_list]
+        self.assertTrue(all(req["stream"] for req in (first, after_read, follow_up)))
+        self.assertEqual(self.stdout.getvalue(), (
+            "你：Agent：我先读取。\n"
+            "[执行中] read\n[已完成] read\n"
+            "Agent：读到了蓝色。\n你：Agent：蓝色。\n你："
+        ))
+        self.assertEqual([tool["function"]["name"] for tool in first["tools"]], ["read"])
+        self.assertEqual(after_read["messages"][-1], {
+            "role": "tool", "tool_call_id": "read-1", "content": "蓝色",
+        })
+        self.assertEqual(follow_up["messages"], [
+            *after_read["messages"],
+            {"role": "assistant", "content": "读到了蓝色。"},
+            {"role": "user", "content": "刚才读到了什么？"},
+        ])
+        self.factory.return_value.close.assert_awaited_once()
+
+    def test_no_stream_still_reports_tool_failure_without_streaming_the_model(self):
+        self.create.side_effect = [
+            tool_response("read", "read-1", {"path": "missing.txt"}),
+            text_response("文件不存在。"),
+        ]
+        status = self.invoke(
+            "读文件\n/exit\n", "--model", "demo", "--tools", "read", "--no-stream", "-nc",
+        )
+        self.assertEqual(status, 0)
+        first, second = [call.kwargs for call in self.create.await_args_list]
+        for request in (first, second):
+            self.assertNotIn("stream", request)
+            self.assertNotIn("stream_options", request)
+        self.assertEqual([m["role"] for m in second["messages"]], ["user", "assistant", "tool"])
+        self.assertEqual(self.stdout.getvalue(), "你：[执行中] read\n[失败] read\nAgent：文件不存在。\n你：")
+
+    def test_single_streamed_prompt_does_not_print_tool_status(self):
+        async def read_request():
+            function = SimpleNamespace(name="read", arguments='{"path":"note.txt"}')
+            call = SimpleNamespace(index=0, id="read-1", function=function)
+            yield stream_chunk(tool_calls=[call], finish="tool_calls")
+
+        (self.cwd / "note.txt").write_text("蓝色", encoding="utf-8")
+        status, out, err, requests = run_cli_prompt(
+            self.cwd, "读文件", read_request(), stream_response("完成"),
+            options=("--stream", "--tools", "read", "-nc"),
+        )
+        self.assertEqual((status, out, err), (0, "完成\n", ""))
+        self.assertEqual(requests[1]["messages"][-1]["content"], "蓝色")
+
+    def test_first_delta_is_visible_and_flushed_before_stream_finishes(self):
+        snapshots = []
+
+        async def chunks():
+            yield stream_chunk()
+            flush.reset_mock()
+            yield stream_chunk("你好")
+            snapshots.append((self.stdout.getvalue(), flush.call_count))
+            yield stream_chunk("！\n", finish="stop")
+
+        self.create.return_value = chunks()
+        with patch.object(self.stdout, "flush", wraps=self.stdout.flush) as flush:
+            status = self.invoke("你好\n/exit\n", "--model", "demo", "--no-tools")
+
+        self.assertEqual(status, 0)
+        self.assertEqual(snapshots[0][0], "你：Agent：你好")
+        self.assertGreaterEqual(snapshots[0][1], 1)
+        self.assertEqual(self.stdout.getvalue(), "你：Agent：你好！\n你：")
+        self.assertEqual(self.create.await_args.kwargs["stream_options"], {"include_usage": True})
+
+    def test_interrupted_stream_keeps_partial_text_and_accepts_follow_up(self):
+        async def interrupted():
+            yield stream_chunk("未完成")
+            raise ConnectionError("连接断开")
+
+        self.create.side_effect = [interrupted(), stream_response("已恢复")]
+        status = self.invoke("开始\n重试\n/exit\n", "--model", "demo", "--no-tools")
+        self.assertEqual(status, 0)
+        self.assertEqual(self.stdout.getvalue(), "你：Agent：未完成\n错误：连接断开\n你：Agent：已恢复\n你：")
+        self.assertEqual(self.create.await_args.kwargs["messages"][-2], {
+            "role": "assistant", "content": "未完成",
+        })
+        self.factory.return_value.close.assert_awaited_once()
+
+    def test_single_prompt_stream_has_no_prefix_or_duplicate_output(self):
+        status, out, err, requests = run_cli_prompt(
+            self.cwd, "你好", stream_response("你", "好"), options=("--stream", "--no-tools"),
+        )
+        self.assertEqual((status, out, err), (0, "你好\n", ""))
+        self.assertTrue(requests[0]["stream"])
+
+    def test_single_prompt_stream_error_ends_partial_line_and_returns_failure(self):
+        async def interrupted():
+            yield stream_chunk("部分内容")
+            raise ConnectionError("流已断开")
+
+        status, out, err, _ = run_cli_prompt(
+            self.cwd, "你好", interrupted(), options=("--stream", "--no-tools"),
+        )
+        self.assertEqual((status, out, err), (1, "部分内容\n", "流已断开\n"))
+
+    def test_missing_key_reports_startup_failure(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
+            self.assertEqual(self.invoke("/exit\n", "--model", "demo"), 1)
+        self.assertIn("OPENAI_API_KEY", self.stderr.getvalue())
+        self.factory.assert_not_called()
+
+    def test_rejects_positional_input_before_opening_a_session(self):
+        for args in (["你好"], ["@missing.txt"], ["你好", "@missing.txt"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.invoke("/exit\n", "--model", "demo", *args)
+            self.assertEqual(error.exception.code, 2)
+        self.factory.assert_not_called()

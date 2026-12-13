@@ -3,8 +3,10 @@ import asyncio
 import sys
 from pathlib import Path
 
-from water_agent.app import run_prompt
+from water_agent.app import create_session, run_prompt
 from water_agent.config import load_settings, load_trust_file, resolve_project_trust
+from water_agent.modes.interactive import run_interactive
+from water_agent.modes.streaming import TextStreamPrinter, write_stdout
 from water_agent.resources import (
     build_system_prompt,
     load_project_context_files,
@@ -13,9 +15,21 @@ from water_agent.resources import (
 )
 
 
-def main(argv=None, *, client_factory=None) -> int:
+async def start_interactive(model_name: str, *, stream: bool = True, **session_options) -> None:
+    async with create_session(model_name, **session_options) as session:
+        await run_interactive(session, write_chunk=write_stdout if stream else None)
+
+
+def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m water_agent")
-    parser.add_argument("prompt")
+    parser.add_argument("prompt", nargs="?", help="单次提问的提示词")
+    parser.add_argument(
+        "--interactive", action="store_true", help="进入连续文本对话，输入 /exit 退出",
+    )
+    parser.add_argument(
+        "--stream", action=argparse.BooleanOptionalAction,
+        help="实时显示回复，交互模式默认开启，单次提问默认关闭",
+    )
     parser.add_argument("--model", help="覆盖配置文件中的模型名")
     parser.add_argument(
         "--model-input",
@@ -67,6 +81,12 @@ def main(argv=None, *, client_factory=None) -> int:
     )
     args = parser.parse_intermixed_args(argv)
 
+    if args.interactive:
+        if args.prompt is not None or args.attachments:
+            parser.error("--interactive 模式请在启动后输入问题，不能同时传入提示词或附件")
+    elif args.prompt is None:
+        parser.error("请提供 prompt 提示词，或使用 --interactive")
+
     try:
         cwd = (args.cwd or Path.cwd()).resolve()
         file_args = []
@@ -103,30 +123,40 @@ def main(argv=None, *, client_factory=None) -> int:
         print("请通过 --model 或 settings.json 中的 model_name 指定模型", file=sys.stderr)
         return 1
 
-    model_input = settings.get("model_inputs", {}).get(model_name, ["text"])
-    if args.model_input is not None:
-        model_input = args.model_input.split(",")
-
     if client_factory is None:
         from openai import AsyncOpenAI
 
         client_factory = AsyncOpenAI
 
+    session_options = {
+        "client_factory": client_factory,
+        "base_url": settings.get("base_url"),
+        "cwd": cwd,
+        "enabled_tools": settings.get("enabled_tools"),
+        "system_prompt": system_prompt,
+    }
+
+    stream = args.interactive if args.stream is None else args.stream
     try:
+        if args.interactive:
+            asyncio.run(start_interactive(model_name, stream=stream, **session_options))
+            return 0
+
+        model_input = settings.get("model_inputs", {}).get(model_name, ["text"])
+        if args.model_input is not None:
+            model_input = args.model_input.split(",")
+
         history = asyncio.run(
             run_prompt(
                 file_text + args.prompt,
                 model_name,
-                client_factory=client_factory,
-                base_url=settings.get("base_url"),
-                cwd=cwd,
-                enabled_tools=settings.get("enabled_tools"),
-                system_prompt=system_prompt,
                 images=images,
                 model_input=model_input,
+                on_event=TextStreamPrinter(write_stdout) if stream else None,
+                **session_options,
             )
         )
-    except (RuntimeError, ValueError) as error:
+    except (RuntimeError, ValueError, OSError) as error:
         print(str(error), file=sys.stderr)
         return 1
 
@@ -135,8 +165,9 @@ def main(argv=None, *, client_factory=None) -> int:
         print(reply.get("error_message") or "模型请求失败或中止", file=sys.stderr)
         return 1
 
-    text = "".join(
-        block["text"] for block in reply["content"] if block["type"] == "text"
-    )
-    print(text)
+    if not stream:
+        text = "".join(
+            block["text"] for block in reply["content"] if block["type"] == "text"
+        )
+        print(text)
     return 0

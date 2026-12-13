@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from water_agent.agent.loop import run_agent
 
 
@@ -28,12 +30,13 @@ class AgentSession:
         text: str,
         *,
         images: list[dict[str, str]] | None = None,
+        on_event: Callable[[dict], None] | None = None,
+        stream_text: bool = True,
     ) -> list[dict]:
         content = [{"type": "text", "text": text}]
-
         if images:
             content.extend(images)
-
+        a:int
         user = {
             "role": "user",
             "content": content,
@@ -44,6 +47,8 @@ class AgentSession:
             self.model,
             self.tools,
             tool_definitions=self.tool_definitions,
+            on_event=on_event,
+            stream_text=stream_text,
         )
 
         self.messages = history

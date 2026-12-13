@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -67,6 +67,7 @@ async def run_prompt(
     system_prompt: str | None = None,
     images: list[dict[str, str]] | None = None,
     model_input: list[str] | tuple[str, ...] | None = None,
+    on_event: Callable[[dict], None] | None = None,
 ) -> list[dict]:
 
     if model_input is not None:
@@ -87,4 +88,5 @@ async def run_prompt(
         return await session.prompt(
             prompt,
             images=images,
+            on_event=on_event,
         )

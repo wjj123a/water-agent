@@ -179,7 +179,7 @@ class RunPromptImageTests(unittest.IsolatedAsyncioTestCase):
                     "看图", "test-model", client_factory=Mock(return_value=client), images=images,
                 )
 
-        prompt.assert_awaited_once_with("看图", images=images)
+        prompt.assert_awaited_once_with("看图", images=images, on_event=None)
         client.close.assert_awaited_once()
 
 

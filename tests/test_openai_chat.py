@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
@@ -411,3 +412,53 @@ class OpenAIImageMessageTests(unittest.IsolatedAsyncioTestCase):
                 create.assert_not_awaited()
                 self.assertEqual(reply["stop_reason"], "error")
                 self.assertIn(field, reply["error_message"])
+
+
+class StreamingEventTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_stream_ends_the_message_and_propagates(self):
+        async def cancelled():
+            yield text_chunk("部分内容")
+            raise asyncio.CancelledError()
+
+        events = []
+        client, _ = make_client(cancelled())
+        with self.assertRaises(asyncio.CancelledError):
+            await run_agent([], OpenAIChatModel(client, "demo"), {}, on_event=events.append)
+        self.assertEqual(events, [
+            {"type": "text_delta", "delta": "部分内容"},
+            {"type": "message_end"},
+        ])
+
+    async def test_output_callback_failure_is_not_a_model_error(self):
+        def write(delta):
+            raise OSError("输出失败")
+
+        client, _ = make_client(stream_chunks(text_chunk("你好")))
+        with self.assertRaisesRegex(OSError, "输出失败"):
+            await OpenAIChatModel(client, "demo")([], on_text_delta=write)
+
+    async def test_event_callback_receives_live_text_but_history_has_one_complete_message(self):
+        events = []
+        snapshots = []
+
+        async def chunks():
+            yield text_chunk("你")
+            snapshots.append(events.copy())
+            yield text_chunk("好", finish_reason="stop")
+            usage = SimpleNamespace(prompt_tokens=3, completion_tokens=2, total_tokens=5)
+            yield SimpleNamespace(choices=[], usage=usage)
+
+        client, create = make_client(chunks())
+        model = OpenAIChatModel(client, "test-model")
+        history = await run_agent([], model, {}, on_event=events.append)
+
+        self.assertTrue(create.await_args.kwargs["stream"])
+        self.assertEqual(snapshots, [[{"type": "text_delta", "delta": "你"}]])
+        self.assertEqual(events, [
+            {"type": "text_delta", "delta": "你"},
+            {"type": "text_delta", "delta": "好"},
+            {"type": "message_end"},
+        ])
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["content"], [{"type": "text", "text": "你好"}])
+        self.assertEqual(history[0]["usage"]["total_tokens"], 5)

@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 
 
 def build_model_error(error, text="", usage=None):
@@ -15,7 +16,7 @@ class OpenAIChatModel:
         self.tool_definitions = tool_definitions
         self.stream = stream
 
-    async def __call__(self, messages):
+    async def __call__(self, messages, *, on_text_delta: Callable[[str], None] | None = None):
         request = {"model": self.model_name}
 
         if self.tool_definitions:
@@ -26,7 +27,8 @@ class OpenAIChatModel:
                 }
                 for definition in self.tool_definitions
             ]
-        if self.stream:
+        stream = self.stream or on_text_delta is not None
+        if stream:
             request["stream"] = True
             request["stream_options"] = {"include_usage": True}
         try:
@@ -34,8 +36,8 @@ class OpenAIChatModel:
             response = await self.client.chat.completions.create(**request)
         except Exception as e:
             return build_model_error(e, text="", usage=None)
-        if self.stream:
-            return await collect_text_stream(response)
+        if stream:
+            return await collect_text_stream(response, on_text_delta=on_text_delta)
         choice = response.choices[0]
         stop_reason = choice.finish_reason
         if stop_reason == "tool_calls":
@@ -58,41 +60,50 @@ class OpenAIChatModel:
         return build_assistant_message(content, stop_reason, getattr(response, "usage", None))
 
 
-async def collect_text_stream(response):
+async def collect_text_stream(response, *, on_text_delta: Callable[[str], None] | None = None):
     parts = []
     finish_reason = None
     tool_calls_buffer = {}
     usage = None
 
-    try:
-        async for chunk in response:
-            chunk_usage = getattr(chunk, "usage", None)
-            if chunk_usage:
-                usage = chunk_usage
-            if not chunk.choices:
-                continue
-            choice = chunk.choices[0]
-            if choice.delta.content:
-                parts.append(choice.delta.content)
-            if choice.finish_reason is not None:
-                finish_reason = choice.finish_reason
-            if choice.delta.tool_calls:
-                for call in choice.delta.tool_calls:
-                    index = call.index
-                    if index not in tool_calls_buffer:
-                        tool_calls_buffer[index] = {
-                            "id": call.id,
-                            "name": None,
-                            "arguments": ""
-                        }
-                    if call.function is None:
-                        continue
-                    if call.function.name:
-                        tool_calls_buffer[index]["name"] = call.function.name
-                    if call.function.arguments:
-                        tool_calls_buffer[index]["arguments"] += call.function.arguments
-    except Exception as e:
-        return build_model_error(e, text="".join(parts), usage=usage)
+    # 只将读取响应时的异常转成模型错误，输出回调的异常交给调用方。
+    chunks = aiter(response)
+    while True:
+        try:
+            chunk = await anext(chunks)
+        except StopAsyncIteration:
+            break
+        except Exception as error:
+            return build_model_error(error, text="".join(parts), usage=usage)
+
+        chunk_usage = getattr(chunk, "usage", None)
+        if chunk_usage:
+            usage = chunk_usage
+        if not chunk.choices:
+            continue
+        choice = chunk.choices[0]
+        if choice.delta.content:
+            parts.append(choice.delta.content)
+            if on_text_delta is not None:
+                on_text_delta(choice.delta.content)
+        if choice.finish_reason is not None:
+            finish_reason = choice.finish_reason
+        if choice.delta.tool_calls:
+            for call in choice.delta.tool_calls:
+                index = call.index
+                if index not in tool_calls_buffer:
+                    tool_calls_buffer[index] = {
+                        "id": call.id,
+                        "name": None,
+                        "arguments": ""
+                    }
+                if call.function is None:
+                    continue
+                if call.function.name:
+                    tool_calls_buffer[index]["name"] = call.function.name
+                if call.function.arguments:
+                    tool_calls_buffer[index]["arguments"] += call.function.arguments
+
     content = [{"type": "text", "text": "".join(parts)}] if parts else []
     for idx in sorted(tool_calls_buffer.keys()):
         data = tool_calls_buffer[idx]
