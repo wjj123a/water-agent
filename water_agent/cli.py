@@ -7,6 +7,7 @@ from water_agent.app import create_session, run_prompt
 from water_agent.config import load_settings, load_trust_file, resolve_project_trust
 from water_agent.modes.interactive import run_interactive
 from water_agent.modes.streaming import TextStreamPrinter, write_stdout
+from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
     build_system_prompt,
     load_project_context_files,
@@ -16,15 +17,25 @@ from water_agent.resources import (
 
 
 async def start_interactive(model_name: str, *, stream: bool = True, **session_options) -> None:
+    write_chunk = write_stdout if stream else None
     async with create_session(model_name, **session_options) as session:
-        await run_interactive(session, write_chunk=write_stdout if stream else None)
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            from prompt_toolkit import PromptSession
+            from prompt_toolkit.patch_stdout import patch_stdout
+
+            terminal = PromptSession[str]()
+            with patch_stdout():
+                await run_interactive(session, read_line=terminal.prompt_async, write_chunk=write_chunk)
+        else:
+            await run_interactive(session, write_chunk=write_chunk)
 
 
 def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m water_agent")
     parser.add_argument("prompt", nargs="?", help="单次提问的提示词")
     parser.add_argument(
-        "--interactive", action="store_true", help="进入连续文本对话，输入 /exit 退出",
+        "--interactive", action="store_true",
+        help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，/model 查看或切换模型，/new 重置，/exit 退出",
     )
     parser.add_argument(
         "--stream", action=argparse.BooleanOptionalAction,
@@ -37,7 +48,12 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         metavar="INPUT",
         help="本次模型的输入能力，可选 text 或 text,image，默认按 model_inputs 配置",
     )
-    parser.add_argument("--base-url")
+    service = parser.add_mutually_exclusive_group()
+    service.add_argument("--base-url")
+    service.add_argument(
+        "--agnes", action="store_true",
+        help=f"使用 Agnes 国内站和 AGNES_API_KEY，默认模型 {AGNES_TEST_MODEL}",
+    )
     parser.add_argument("--cwd", type=Path)
     parser.add_argument(
         "--system-prompt", metavar="TEXT_OR_FILE", help="用文本或文件覆盖 SYSTEM.md",
@@ -100,8 +116,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         decisions = load_trust_file(user_dir / "trust.json")
         trusted = resolve_project_trust(cwd, decisions, override=args.trust_override)
         cli = {
-            "model_name": args.model,
-            "base_url": args.base_url,
+            "model_name": AGNES_TEST_MODEL if args.agnes and args.model is None else args.model,
+            "base_url": AGNES_CN_BASE_URL if args.agnes else args.base_url,
             "enabled_tools": args.enabled_tools,
         }
         settings = load_settings(cwd, cli, project_trusted=trusted, user_dir=user_dir)
@@ -138,14 +154,18 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     stream = args.interactive if args.stream is None else args.stream
     try:
+        model_inputs = dict(settings.get("model_inputs", {}))
+        if args.model_input is not None:
+            model_inputs[model_name] = args.model_input.split(",")
+
         if args.interactive:
-            asyncio.run(start_interactive(model_name, stream=stream, **session_options))
+            asyncio.run(start_interactive(
+                model_name, stream=stream, model_inputs=model_inputs, **session_options,
+            ))
             return 0
 
-        model_input = settings.get("model_inputs", {}).get(model_name, ["text"])
-        if args.model_input is not None:
-            model_input = args.model_input.split(",")
-
+        assert args.prompt is not None  # 单次模式已在参数解析后检查提示词
+        model_input = model_inputs.get(model_name, ["text"])
         history = asyncio.run(
             run_prompt(
                 file_text + args.prompt,

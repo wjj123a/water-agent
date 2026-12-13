@@ -44,6 +44,10 @@ class TextStreamPrinter:
             self.started = True
             self.ends_with_newline = delta.endswith("\n")
         elif event["type"] == "message_end":
-            if self.started and not self.ends_with_newline:
-                self.write("\n")
-            self.started = False
+            self.finish_line()
+
+    def finish_line(self) -> None:
+        """在消息结束或插入交互提示时收尾，避免提示与正文连在一起。"""
+        if self.started and not self.ends_with_newline:
+            self.write("\n")
+        self.started = False

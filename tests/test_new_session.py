@@ -61,6 +61,10 @@ class ResetSessionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(started.wait(), timeout=2)
             with self.assertRaises(RuntimeError):
                 session.reset()
+            with self.assertRaises(RuntimeError):
+                await asyncio.wait_for(session.prompt("重复提交"), timeout=2)
+            with self.assertRaises(RuntimeError):
+                session.reset()
         finally:
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
@@ -79,12 +83,8 @@ class ResetSessionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class NewSessionCliTests(unittest.TestCase):
-    def test_new_is_local_and_next_request_keeps_only_the_system_prompt(self):
-        def response(text):
-            reply = SimpleNamespace(content=text, tool_calls=None)
-            return SimpleNamespace(choices=[SimpleNamespace(message=reply, finish_reason="stop")])
-
-        create = AsyncMock(side_effect=[response("记住了。"), response("请告诉我你的名字。")])
+    def invoke(self, lines, responses, *options):
+        create = AsyncMock(side_effect=responses)
         client = SimpleNamespace(
             chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock(),
         )
@@ -94,19 +94,44 @@ class NewSessionCliTests(unittest.TestCase):
             TemporaryDirectory() as cwd,
             patch.object(Path, "home", return_value=Path(cwd)),
             patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}),
-            patch.object(sys, "stdin", io.StringIO("我叫小明\n /new \n我叫什么？\n/exit\n")),
+            patch.object(sys, "stdin", io.StringIO(lines)),
             redirect_stdout(output),
         ):
             code = main([
-                "--interactive", "--model", "demo", "--cwd", cwd, "--no-tools",
-                "--no-stream", "--system-prompt", "简短回答", "-nc",
+                "--interactive", "--model", "demo", "--cwd", cwd, "--no-tools", "-nc", *options,
             ], client_factory=factory)
 
         self.assertEqual(code, 0)
-        self.assertEqual(output.getvalue().count("已开始新会话。"), 1)
         factory.assert_called_once()
         client.close.assert_awaited_once()
-        first, second = [c.kwargs["messages"] for c in create.await_args_list]
+        return output.getvalue(), [call.kwargs["messages"] for call in create.await_args_list]
+
+    def test_streaming_reset_is_local_and_only_matches_the_exact_command(self):
+        async def stream(text):
+            delta = SimpleNamespace(content=text, tool_calls=None)
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason="stop")])
+
+        output, requests = self.invoke(
+            "你好\n/new\n/new 是什么意思？\n/exit\n",
+            [stream("第一次回答"), stream("第二次回答")],
+        )
+        self.assertEqual(output, "你：Agent：第一次回答\n你：已开始新会话。\n你：Agent：第二次回答\n你：")
+        self.assertEqual(requests, [
+            [{"role": "user", "content": "你好"}],
+            [{"role": "user", "content": "/new 是什么意思？"}],
+        ])
+
+    def test_new_is_local_and_next_request_keeps_only_the_system_prompt(self):
+        def response(text):
+            reply = SimpleNamespace(content=text, tool_calls=None)
+            return SimpleNamespace(choices=[SimpleNamespace(message=reply, finish_reason="stop")])
+
+        output, (first, second) = self.invoke(
+            "我叫小明\n /new \n我叫什么？\n/exit\n",
+            [response("记住了。"), response("请告诉我你的名字。")],
+            "--no-stream", "--system-prompt", "简短回答",
+        )
+        self.assertEqual(output.count("已开始新会话。"), 1)
         self.assertEqual(first[-1], {"role": "user", "content": "我叫小明"})
         self.assertEqual(second, [
             {"role": "system", "content": "简短回答"},

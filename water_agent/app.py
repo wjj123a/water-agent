@@ -4,6 +4,7 @@ from pathlib import Path
 
 from water_agent.agent_session import AgentSession
 from water_agent.providers.model_registry import (
+    ModelRegistry,
     normalize_model_input,
     require_image_input,
 )
@@ -21,6 +22,7 @@ async def create_session(
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
     system_prompt: str | None = None,
+    model_inputs: dict[str, list[str]] | None = None,
 ) -> AsyncIterator[AgentSession]:
 
     client = create_openai_client(
@@ -37,15 +39,23 @@ async def create_session(
                 cwd, enabled_tools
             )
 
-        model = OpenAIChatModel(
-            client,
-            model_name,
-            tool_definitions=tool_definitions,
-        )
+        registry = ModelRegistry()
+        candidates = {model_name: ["text"], **(model_inputs or {})}
+        for name, inputs in candidates.items():
+            adapter = OpenAIChatModel(client, name, tool_definitions=tool_definitions)
+            registry.register("openai", name, adapter, input=inputs)
+
+        def resolve_model(name: str, require_images: bool) -> OpenAIChatModel:
+            try:
+                return registry.get_model("openai", name, require_images=require_images)
+            except KeyError:
+                raise ValueError(f"未知模型 {name}，可选模型：{', '.join(candidates)}") from None
 
         session = AgentSession(
-            model,
+            resolve_model(model_name, False),
             tools,
+            model_name=model_name,
+            resolve_model=resolve_model,
             system_prompt=system_prompt,
             tool_definitions=tool_definitions,
         )
