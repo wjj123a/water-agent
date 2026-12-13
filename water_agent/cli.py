@@ -1,7 +1,10 @@
 import argparse
 import asyncio
+import os
 import sys
+from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 from water_agent.app import create_session, run_prompt
 from water_agent.config import load_settings, load_trust_file, resolve_project_trust
@@ -14,6 +17,44 @@ from water_agent.resources import (
     load_system_prompt_files,
     process_file_arguments,
 )
+from water_agent.session_store import SessionInfo, SessionStore
+
+
+def _session_directory(cwd: Path, user_dir: Path, override: Path | None) -> Path:
+    """决定保存位置，等会话产生消息后再创建目录。"""
+    if override is not None:
+        return (cwd / override.expanduser()).resolve()
+
+    # cwd 已解析为绝对路径，Windows 下再统一大小写和分隔符。
+    workspace = os.path.normcase(str(cwd))
+    key = sha256(workspace.encode("utf-8")).hexdigest()[:16]
+    return user_dir / "sessions" / key
+
+
+def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
+    if not sessions:
+        print("当前工作区没有可恢复的会话。", file=sys.stderr)
+        return None
+
+    print("当前工作区的历史会话（最近修改在前）", file=sys.stderr)
+    for number, item in enumerate(sessions, start=1):
+        timestamp = item.modified.astimezone().strftime("%Y-%m-%d %H:%M")
+        print(f"{number:>3}. {timestamp}  {item.preview}", file=sys.stderr)
+
+    while True:
+        print("输入会话编号，回车或 q 取消 > ", end="", file=sys.stderr, flush=True)
+        try:
+            choice = input().strip()
+        except (EOFError, KeyboardInterrupt):
+            print(file=sys.stderr)
+            return None
+        if not choice or choice.lower() == "q":
+            return None
+        if choice.isdecimal() and len(choice) <= len(str(len(sessions))):
+            number = int(choice)
+            if 1 <= number <= len(sessions):
+                return sessions[number - 1]
+        print(f"请输入 1 到 {len(sessions)} 之间的编号。", file=sys.stderr)
 
 
 async def start_interactive(model_name: str, *, stream: bool = True, **session_options) -> None:
@@ -55,6 +96,24 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         help=f"使用 Agnes 国内站和 AGNES_API_KEY，默认模型 {AGNES_TEST_MODEL}",
     )
     parser.add_argument("--cwd", type=Path)
+    recovery = parser.add_mutually_exclusive_group()
+    recovery.add_argument(
+        "--resume", "-r", action="store_true",
+        help="按编号选择当前工作区的会话，无提问时进入交互模式",
+    )
+    recovery.add_argument(
+        "--continue", "-c", dest="continue_recent", action="store_true",
+        help="恢复当前工作区最近修改的会话，没有历史时开始新会话",
+    )
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument(
+        "--session-dir", type=Path, metavar="DIR",
+        help="会话保存目录，相对路径基于工作区。默认在 ~/.water_agent/sessions 下按工作区保存",
+    )
+    storage.add_argument(
+        "--no-session", action="store_true",
+        help="本次不保存会话。默认明文保存对话、附件内容和工具结果",
+    )
     parser.add_argument(
         "--system-prompt", metavar="TEXT_OR_FILE", help="用文本或文件覆盖 SYSTEM.md",
     )
@@ -96,6 +155,13 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         const=[],
     )
     args = parser.parse_intermixed_args(argv)
+    if args.continue_recent and args.no_session:
+        parser.error("--continue 不能与 --no-session 同时使用")
+
+    if args.resume and args.no_session:
+        parser.error("--resume 不能与 --no-session 同时使用")
+    if args.resume and args.prompt is None:
+        args.interactive = True
 
     if args.interactive:
         if args.prompt is not None or args.attachments:
@@ -113,6 +179,15 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             file_args.append(attachment[1:])
         file_text, images = process_file_arguments(file_args, cwd=cwd)
         user_dir = Path.home() / ".water_agent"
+        session_dir = _session_directory(cwd, user_dir, args.session_dir)
+        initial_store = None
+        if args.resume:
+            selected = select_session(SessionStore.list_sessions(session_dir, cwd=cwd))
+            if selected is None:
+                return 0
+            initial_store = SessionStore.open_selected(selected, cwd=cwd)
+        elif args.continue_recent:
+            initial_store = SessionStore.open_recent(session_dir, cwd=cwd)
         decisions = load_trust_file(user_dir / "trust.json")
         trusted = resolve_project_trust(cwd, decisions, override=args.trust_override)
         cli = {
@@ -144,7 +219,12 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
         client_factory = AsyncOpenAI
 
+    def new_store() -> SessionStore:
+        return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd)
+
     session_options = {
+        "store_factory": None if args.no_session else new_store,
+        "initial_store": initial_store,
         "client_factory": client_factory,
         "base_url": settings.get("base_url"),
         "cwd": cwd,
