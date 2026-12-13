@@ -156,8 +156,8 @@ def _iter_sessions(directory: str | Path, cwd: str | Path) -> Iterator[SessionIn
 class SessionStore:
     def __init__(self, path: Path):
         self._path = path
-        self._messages: list[dict] = []
-        self._last_id: str | None = None
+        self._entries: dict[str, dict] = {}
+        self._leaf_id: str | None = None
         self._size = 0
         self._header: dict = {}
 
@@ -175,7 +175,7 @@ class SessionStore:
 
     @classmethod
     def open(cls, path: str | Path) -> Self:
-        """读回单条历史。按二进制逐行解码，乱码也能定位到具体行。"""
+        """依次重放消息和分支切换，按行报告文件损坏的位置。"""
         store = cls(Path(path).resolve())
         seen: set[str] = set()
         with store._path.open("rb") as file:
@@ -190,13 +190,15 @@ class SessionStore:
                         store._header = row
                         continue
 
+                    if row.get("type") == "branch":
+                        store._leaf_id = store._checked_target(row.get("target_id"))
+                        continue
                     if row.get("type") != "message":
                         raise ValueError("未知的条目类型")
-                    if "parent_id" not in row or row["parent_id"] != store._last_id:
-                        raise ValueError("父节点与上一条记录不符")
+                    if "parent_id" not in row or row["parent_id"] != store._leaf_id:
+                        raise ValueError("父节点与当前会话位置不符")
                     _check_message(row.get("message"))
-                    store._messages.append(row["message"])
-                    store._last_id = row["id"]
+                    store._index_message(row)
                 except ValueError as error:
                     raise ValueError(f"{store._path} 第 {number} 行损坏，{error}") from error
             store._size = file.tell()
@@ -217,11 +219,11 @@ class SessionStore:
         if (
             store._header["id"] != info.session_id
             or Path(store._header["cwd"]) != Path(cwd).resolve()
-            or not store._messages
+            or not store._entries
         ):
             raise ValueError("所选会话已变化或不属于当前工作区，请重新选择")
         try:
-            _check_tool_pairs(store._messages)
+            store._checked_target(store._leaf_id)
         except ValueError as error:
             raise ValueError(f"{info.path} {error}") from error
         return store
@@ -231,21 +233,75 @@ class SessionStore:
         info = next(_iter_sessions(directory, cwd), None)
         return cls.open_selected(info, cwd=cwd) if info is not None else None
 
-    def append_message(self, message: dict) -> str:
-        """先完整编码和写入，再推进内存中的历史和父节点。"""
-        _check_message(message)
-        snapshot = deepcopy(message)
-        row = {**_record("message"), "parent_id": self._last_id, "message": snapshot}
+    @property
+    def leaf_id(self) -> str | None:
+        """当前分支停留的节点。它可以已经有其他子节点。"""
+        return self._leaf_id
+
+    def _path_to(self, entry_id: str | None) -> list[dict]:
+        """只在内部使用原条目，给外部调用方的结果另做深拷贝。"""
+        path = []
+        while entry_id is not None:
+            if entry_id not in self._entries:
+                raise ValueError("会话节点不存在")
+            row = self._entries[entry_id]
+            path.append(row)
+            entry_id = row["parent_id"]
+        path.reverse()
+        return path
+
+    def get_branch(self, entry_id: str | None = None) -> list[dict]:
+        """查看指定节点的路径，省略 ID 时查看当前分支。"""
+        target = self._leaf_id if entry_id is None else entry_id
+        return deepcopy(self._path_to(target))
+
+    def get_tree(self) -> list[dict]:
+        """按写入顺序构造树，逐条复制，避免递归遍历深层子节点。"""
+        roots: list[dict] = []
+        nodes: dict[str, dict] = {}
+        for entry_id, row in self._entries.items():
+            node: dict = {"entry": deepcopy(row), "children": []}
+            nodes[entry_id] = node
+            parent_id = row["parent_id"]
+            if parent_id is None:
+                roots.append(node)
+            else:
+                nodes[parent_id]["children"].append(node)
+        return roots
+
+    def get_messages(self) -> list[dict]:
+        """只交出活动路径中的内部消息，不包含分支操作或兄弟节点。"""
+        return [deepcopy(row["message"]) for row in self._path_to(self._leaf_id)]
+
+    def _checked_target(self, entry_id: object) -> str:
+        if not isinstance(entry_id, str) or entry_id not in self._entries:
+            raise ValueError("分支目标必须是已有的消息节点")
+        _check_tool_pairs([row["message"] for row in self._path_to(entry_id)])
+        return entry_id
+
+    def branch(self, entry_id: str) -> None:
+        """持久化当前选择。下一条消息才会创建新的子节点。"""
+        target = self._checked_target(entry_id)
+        if target == self._leaf_id:
+            return
+        self._write_row({**_record("branch"), "target_id": target})
+        self._leaf_id = target
+
+    def _write_row(self, row: dict) -> None:
         data = _encode(row)
-        # 文件必须已存在，避免在文件被移走后写出没有文件头的历史。
         with self._path.open("r+b") as file:
             if file.seek(0, SEEK_END) != self._size:
                 raise RuntimeError("会话文件长度已变化，请重新打开会话")
             file.write(data)
         self._size += len(data)
-        self._messages.append(snapshot)
-        self._last_id = row["id"]
-        return row["id"]
 
-    def get_messages(self) -> list[dict]:
-        return deepcopy(self._messages)
+    def _index_message(self, row: dict) -> None:
+        self._entries[row["id"]] = row
+        self._leaf_id = row["id"]
+
+    def append_message(self, message: dict) -> str:
+        _check_message(message)
+        row = {**_record("message"), "parent_id": self._leaf_id, "message": deepcopy(message)}
+        self._write_row(row)
+        self._index_message(row)
+        return row["id"]

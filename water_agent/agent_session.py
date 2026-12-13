@@ -60,14 +60,18 @@ class AgentSession:
         self._steering.clear()
         self._follow_ups.clear()
 
-    @property
-    def requires_images(self) -> bool:
+    @staticmethod
+    def _has_images(messages: list[dict]) -> bool:
         return any(
             block["type"] == "image"
-            for message in self.messages
+            for message in messages
             if message["role"] == "user"
             for block in message["content"]
         )
+
+    @property
+    def requires_images(self) -> bool:
+        return self._has_images(self.messages)
 
     def set_model(self, name: str) -> None:
         if self._running:
@@ -85,19 +89,55 @@ class AgentSession:
         self.model = selected
         self.model_name = name
 
+    def _initial_messages(self) -> list[dict]:
+        if not self._system_prompt:
+            return []
+        return [{
+            "role": "system",
+            "content": [{"type": "text", "text": self._system_prompt}],
+        }]
+
+    @property
+    def leaf_id(self) -> str | None:
+        """当前已保存的消息节点。"""
+        return self._store.leaf_id if self._store is not None else None
+
+    def get_tree(self) -> list[dict]:
+        """返回已保存的树副本，不触发新建会话文件。"""
+        return self._store.get_tree() if self._store is not None else []
+
+    def branch(self, entry_id: str) -> None:
+        """在两轮提问之间切换到指定消息，下一轮从该节点续写。"""
+        if self._running:
+            raise RuntimeError("请等待当前回复结束后再切换分支")
+        if self._store is None:
+            raise RuntimeError("当前会话没有已保存的节点")
+        if not isinstance(entry_id, str) or not entry_id:
+            raise ValueError("分支目标必须是已有的消息节点")
+
+        # 上一轮可能只保存了部分消息，补写后才能判断当前位置。
+        self._save_pending_messages()
+        if entry_id == self._store.leaf_id:
+            return
+
+        messages = self._initial_messages()
+        messages.extend(row["message"] for row in self._store.get_branch(entry_id))
+        if self._resolve_model is not None and self.model_name is not None and self._has_images(messages):
+            self._resolve_model(self.model_name, True)
+
+        # 存储层会校验工具配对。写入成功后再替换内存，防止失败时丢失上下文。
+        self._store.branch(entry_id)
+        self.messages = messages
+        self._saved_count = len(messages)
+        self._clear_queues()
+
     def reset(self) -> None:
         """开始新对话，保留初始系统提示词和当前模型、工具配置。"""
         if self._running:
             raise RuntimeError("请等待当前回复结束后再新建会话")
 
         self._clear_queues()
-        self.messages: list[dict] = []
-        if self._system_prompt:
-            self.messages.append({
-                "role": "system",
-                "content": [{"type": "text", "text": self._system_prompt}],
-            })
-
+        self.messages = self._initial_messages()
         # 系统提示由应用重建。新会话首次有消息时才创建文件。
         self._store = None
         self._saved_count = len(self.messages)
