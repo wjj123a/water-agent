@@ -39,7 +39,11 @@ def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
     print("当前工作区的历史会话（最近修改在前）", file=sys.stderr)
     for number, item in enumerate(sessions, start=1):
         timestamp = item.modified.astimezone().strftime("%Y-%m-%d %H:%M")
-        print(f"{number:>3}. {timestamp}  {item.preview}", file=sys.stderr)
+        short_id = item.session_id[:8]
+        label = ""
+        if item.is_fork:
+            label = f"[副本 {short_id}] " if short_id.isalnum() else "[副本] "
+        print(f"{number:>3}. {timestamp}  {label}{item.preview}", file=sys.stderr)
 
     while True:
         print("输入会话编号，回车或 q 取消 > ", end="", file=sys.stderr, flush=True)
@@ -76,13 +80,15 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     parser.add_argument("prompt", nargs="?", help="单次提问的提示词")
     parser.add_argument(
         "--interactive", action="store_true",
-        help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，/model 查看或切换模型，/new 重置，/exit 退出",
+        help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
+             "/model 查看或切换模型，/tree 查看并切换分支，/fork 复制所选节点之前的历史，"
+             "/new 重置，/exit 退出",
     )
     parser.add_argument(
         "--stream", action=argparse.BooleanOptionalAction,
         help="实时显示回复，交互模式默认开启，单次提问默认关闭",
     )
-    parser.add_argument("--model", help="覆盖配置文件中的模型名")
+    parser.add_argument("--model", help="指定本次模型，优先于会话记录和配置文件")
     parser.add_argument(
         "--model-input",
         choices=("text", "text,image"),
@@ -210,6 +216,16 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         return 1
 
     model_name = settings.get("model_name")
+    model_inputs = dict(settings.get("model_inputs") or {})
+    if model_name:
+        # 恢复历史模型后，/model 仍应能切回本次启动的默认模型。
+        model_inputs.setdefault(model_name, ["text"])
+    if initial_store is not None and args.model is None and initial_store.model_name is not None:
+        saved = initial_store.model_name
+        if saved not in model_inputs:
+            print(f"历史模型 {saved} 不在当前候选列表，请用 --model 显式指定模型", file=sys.stderr)
+            return 1
+        model_name = saved
     if not model_name or not model_name.strip():
         print("请通过 --model 或 settings.json 中的 model_name 指定模型", file=sys.stderr)
         return 1
@@ -234,7 +250,6 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     stream = args.interactive if args.stream is None else args.stream
     try:
-        model_inputs = dict(settings.get("model_inputs", {}))
         if args.model_input is not None:
             model_inputs[model_name] = args.model_input.split(",")
 

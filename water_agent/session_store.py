@@ -20,6 +20,12 @@ def _encode(row: dict) -> bytes:
     return (text + "\n").encode("utf-8")
 
 
+def _validate_model_name(name: object) -> str:
+    if not isinstance(name, str) or not name.strip() or not name.isprintable():
+        raise ValueError("模型名必须为非空的可打印文本")
+    return name.strip()
+
+
 def _check_message(message: object) -> None:
     if not isinstance(message, dict) or message.get("role") not in ("user", "assistant", "tool_result"):
         raise ValueError("只能保存用户、助手或工具结果消息")
@@ -94,25 +100,29 @@ class SessionInfo:
     session_id: str
     modified: datetime
     preview: str
+    is_fork: bool = False
 
 
 def _read_preview(file: BinaryIO) -> str | None:
-    """最多扫描 64 KiB 正文。仅文件头返回 None，超大的消息仍允许选中。"""
-    limit = 64 * 1024
-    remaining = limit
+    """最多扫描 64 KiB 正文。跳过模型记录，尚无消息的会话不参与恢复。"""
+    remaining = 64 * 1024
+    has_message = False
     while remaining:
         raw = file.readline(remaining)
         if not raw:
-            return None if remaining == limit else "（无用户文本）"
+            return "（无用户文本）" if has_message else None
         remaining -= len(raw)
         try:
             row = _decode_record(raw)
+            if row.get("type") == "model_change":
+                continue
             if row.get("type") != "message" or "message" not in row:
                 return "（无法预览）"
             message = row["message"]
             _check_message(message)
         except ValueError:
             return "（无法预览）"
+        has_message = True
         if message["role"] != "user":
             continue
         text = " ".join(block["text"] for block in message["content"] if block["type"] == "text")
@@ -150,7 +160,7 @@ def _iter_sessions(directory: str | Path, cwd: str | Path) -> Iterator[SessionIn
             continue
         if preview is not None:
             modified = datetime.fromtimestamp(mtime / 1_000_000_000, UTC)
-            yield SessionInfo(path, header["id"], modified, preview)
+            yield SessionInfo(path, header["id"], modified, preview, is_fork="parent_session_id" in header)
 
 
 class SessionStore:
@@ -160,6 +170,7 @@ class SessionStore:
         self._leaf_id: str | None = None
         self._size = 0
         self._header: dict = {}
+        self._model_name: str | None = None
 
     @classmethod
     def create(cls, path: str | Path, *, cwd: str | Path) -> Self:
@@ -190,6 +201,9 @@ class SessionStore:
                         store._header = row
                         continue
 
+                    if row.get("type") == "model_change":
+                        store._model_name = _validate_model_name(row.get("model_name"))
+                        continue
                     if row.get("type") == "branch":
                         store._leaf_id = store._checked_target(row.get("target_id"))
                         continue
@@ -286,6 +300,56 @@ class SessionStore:
             return
         self._write_row({**_record("branch"), "target_id": target})
         self._leaf_id = target
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def model_name(self) -> str | None:
+        """会话最近保存的模型名。旧文件可能没有模型记录。"""
+        return self._model_name
+
+    def append_model_change(self, model_name: str) -> None:
+        """按会话记录模型选择，不改变消息树的当前节点。"""
+        name = _validate_model_name(model_name)
+        if name == self._model_name:
+            return
+        self._write_row({**_record("model_change"), "model_name": name})
+        self._model_name = name
+
+    def fork(self, entry_id: str, *, model_name: str | None = None) -> Self:
+        """将目标节点之前的祖先路径复制到同目录下的新会话。"""
+        if not isinstance(entry_id, str) or entry_id not in self._entries:
+            raise ValueError("复制目标必须是已有的消息节点")
+        rows = self._path_to(self._entries[entry_id]["parent_id"])
+        _check_tool_pairs([row["message"] for row in rows])
+
+        header = {
+            **_record("session"),
+            "version": 1,
+            "cwd": self._header["cwd"],
+            "parent_session_id": self._header["id"],
+            "fork_before_id": entry_id,
+        }
+        target = type(self)(self._path.with_name(f"{header['id']}.jsonl"))
+        target._header = header
+        target._model_name = self._model_name if model_name is None else _validate_model_name(model_name)
+        # 文件名冲突时直接抛错，清理范围仅限本次成功创建的文件。
+        file = target.path.open("xb")
+        try:
+            with file:
+                file.write(_encode(header))
+                if target._model_name is not None:
+                    file.write(_encode({**_record("model_change"), "model_name": target._model_name}))
+                for row in rows:
+                    file.write(_encode(row))
+                    target._index_message(deepcopy(row))
+                target._size = file.tell()
+        except BaseException:
+            target.path.unlink(missing_ok=True)
+            raise
+        return target
 
     def _write_row(self, row: dict) -> None:
         data = _encode(row)

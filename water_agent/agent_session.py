@@ -1,5 +1,6 @@
 from collections import deque
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from water_agent.agent.loop import run_agent
 from water_agent.session_store import SessionStore
@@ -86,6 +87,10 @@ class AgentSession:
             return
 
         selected = self._resolve_model(name, self.requires_images)
+        # 先补写旧模型的消息，再保存新选择。写入失败时仍使用原适配器。
+        self._save_pending_messages()
+        if self._store is not None:
+            self._store.append_model_change(name)
         self.model = selected
         self.model_name = name
 
@@ -106,30 +111,48 @@ class AgentSession:
         """返回已保存的树副本，不触发新建会话文件。"""
         return self._store.get_tree() if self._store is not None else []
 
-    def branch(self, entry_id: str) -> None:
-        """在两轮提问之间切换到指定消息，下一轮从该节点续写。"""
+    def _prepare_navigation(self, entry_id: str) -> SessionStore:
         if self._running:
-            raise RuntimeError("请等待当前回复结束后再切换分支")
+            raise RuntimeError("请等待当前回复结束后再切换分支或复制会话")
         if self._store is None:
             raise RuntimeError("当前会话没有已保存的节点")
         if not isinstance(entry_id, str) or not entry_id:
-            raise ValueError("分支目标必须是已有的消息节点")
+            raise ValueError("目标必须是已有的消息节点")
 
         # 上一轮可能只保存了部分消息，补写后才能判断当前位置。
         self._save_pending_messages()
-        if entry_id == self._store.leaf_id:
-            return
+        return self._store
 
+    def _messages_for_path(self, rows: list[dict]) -> list[dict]:
         messages = self._initial_messages()
-        messages.extend(row["message"] for row in self._store.get_branch(entry_id))
+        messages.extend(row["message"] for row in rows)
         if self._resolve_model is not None and self.model_name is not None and self._has_images(messages):
             self._resolve_model(self.model_name, True)
+        return messages
 
-        # 存储层会校验工具配对。写入成功后再替换内存，防止失败时丢失上下文。
-        self._store.branch(entry_id)
+    def _activate_history(self, store: SessionStore, messages: list[dict]) -> None:
+        """存储层写入成功后才替换上下文和保存位置。"""
+        self._store = store
         self.messages = messages
         self._saved_count = len(messages)
         self._clear_queues()
+
+    def branch(self, entry_id: str) -> None:
+        """在两轮提问之间切换到指定消息，下一轮从该节点续写。"""
+        store = self._prepare_navigation(entry_id)
+        if entry_id == store.leaf_id:
+            return
+        messages = self._messages_for_path(store.get_branch(entry_id))
+        store.branch(entry_id)
+        self._activate_history(store, messages)
+
+    def fork(self, entry_id: str) -> Path:
+        """复制到目标消息之前，切换到独立会话并返回新文件路径。"""
+        store = self._prepare_navigation(entry_id)
+        messages = self._messages_for_path(store.get_branch(entry_id)[:-1])
+        target = store.fork(entry_id, model_name=self.model_name)
+        self._activate_history(target, messages)
+        return target.path
 
     def reset(self) -> None:
         """开始新对话，保留初始系统提示词和当前模型、工具配置。"""
@@ -151,6 +174,9 @@ class AgentSession:
                 return
             self._store = self._store_factory()
 
+        # 首轮、/new 和显式 --model 覆盖都等到有新消息时才记录。
+        if self.model_name is not None:
+            self._store.append_model_change(self.model_name)
         while self._saved_count < len(self.messages):
             message = self.messages[self._saved_count]
             if "error_message" in message:

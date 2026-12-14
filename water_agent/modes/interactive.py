@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from water_agent.agent_session import AgentSession
 from water_agent.modes.events import EventDispatcher
 from water_agent.modes.streaming import TextStreamPrinter, ToolStatusPrinter, write_stdout_line
+from water_agent.modes.tree import build_tree_rows
 
 
 Reader = Callable[[str], str | Awaitable[str]]
@@ -21,11 +22,11 @@ def _is_input_file() -> bool:
         return sys.stdin.seekable()
 
 
-async def _read_input(read_line: Reader) -> str:
+async def _read_input(read_line: Reader, prompt: str = "你：") -> str:
     try:
         if inspect.iscoroutinefunction(read_line):
-            return await read_line("你：")
-        value = await asyncio.to_thread(read_line, "你：")
+            return await read_line(prompt)
+        value = await asyncio.to_thread(read_line, prompt)
         return await value if inspect.isawaitable(value) else value
     except KeyboardInterrupt:
         return "/cancel"
@@ -73,6 +74,8 @@ async def run_interactive(
 
     # 重定向的普通文件是预录脚本，按行等待每次回答。终端和管道允许实时干预。
     scripted = read_line is input and _is_input_file()
+    tree_rows: list[tuple[str, str]] = []
+    tree_action = ""
     reading: asyncio.Task[str] | None = None
     running: asyncio.Task[None] | None = None
     try:
@@ -81,7 +84,8 @@ async def run_interactive(
                 await running
                 running = None
             if reading is None:
-                reading = asyncio.create_task(_read_input(read_line))
+                prompt = "节点编号（回车或 q 取消）> " if tree_rows else "你："
+                reading = asyncio.create_task(_read_input(read_line, prompt))
             if running is not None:
                 await asyncio.wait((reading, running), return_when=asyncio.FIRST_COMPLETED)
                 if running.done():
@@ -94,10 +98,36 @@ async def run_interactive(
             reading = None
 
             command = text.strip()
-            if not command:
-                continue
             if command == "/exit":
                 return
+            if tree_rows:
+                if command.lower() in ("", "q", "/cancel"):
+                    tree_rows = []
+                    notify("已取消选择。")
+                    continue
+                number = 0
+                if command.isdecimal() and len(command) <= len(str(len(tree_rows))):
+                    number = int(command)
+                if not 1 <= number <= len(tree_rows):
+                    notify(f"请输入 1 到 {len(tree_rows)} 之间的节点编号。")
+                    continue
+                target, _ = tree_rows[number - 1]
+                tree_rows = []
+                try:
+                    if tree_action == "/fork":
+                        path = session.fork(target)
+                        message = f"已切换到独立会话 {path.name}，请继续提问。"
+                    else:
+                        session.branch(target)
+                        message = f"当前节点为 {number}，下一条消息将从这里继续。"
+                except (ValueError, RuntimeError, OSError) as error:
+                    action = "复制" if tree_action == "/fork" else "切换"
+                    notify(f"{action}失败：{error}")
+                else:
+                    notify(message)
+                continue
+            if not command:
+                continue
             if command == "/cancel":
                 if running is None:
                     notify("当前没有正在执行的任务。")
@@ -109,18 +139,27 @@ async def run_interactive(
                 continue
 
             parts = command.split(maxsplit=1)
-            if command == "/new" or parts[0] == "/model":
+            if command in ("/new", "/tree", "/fork") or parts[0] == "/model":
                 if command == "/model":
                     notify(f"当前模型：{session.model_name or '未指定'}")
                 elif running is not None:
                     notify("当前任务正在执行，请等待完成或先输入 /cancel。")
+                elif command in ("/tree", "/fork"):
+                    tree_action = command
+                    tree_rows = build_tree_rows(session.get_tree(), session.leaf_id)
+                    if not tree_rows:
+                        notify("当前会话没有已保存的节点。")
+                    else:
+                        notify("复制到新会话（不含选中节点）" if tree_action == "/fork" else "会话树")
+                        for _, line in tree_rows:
+                            write_line(line)
                 elif command == "/new":
                     session.reset()
                     notify("已开始新会话。")
                 else:
                     try:
                         session.set_model(parts[1])
-                    except (ValueError, RuntimeError) as error:
+                    except (ValueError, RuntimeError, OSError) as error:
                         notify(f"错误：{error}")
                     else:
                         notify(f"已切换模型：{session.model_name}")
