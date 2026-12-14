@@ -1,16 +1,27 @@
 """Water Agent v1 会话存储。一个文件同一时间只由一个实例追加。"""
 
 import json
+import os
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from os import SEEK_END
 from pathlib import Path
 from typing import BinaryIO, Self
 from uuid import uuid4
 
 from water_agent.agent.messages import check_tool_pairs
+
+
+def session_directory(cwd: Path, user_dir: Path, override: str | Path | None) -> Path:
+    """CLI 和 SDK 共享会话目录。cwd 由调用方解析为绝对路径。"""
+    if override is not None:
+        return (cwd / Path(override).expanduser()).resolve()
+    workspace = os.path.normcase(str(cwd))
+    key = sha256(workspace.encode("utf-8")).hexdigest()[:16]
+    return user_dir / "sessions" / key
 
 
 def _record(kind: str) -> dict:
@@ -263,19 +274,24 @@ class SessionStore:
     @classmethod
     def open_selected(cls, info: SessionInfo, *, cwd: str | Path) -> Self:
         """根据用户看到的列表项恢复，不重新排序或自动改选。"""
-        if info.path.is_symlink() or not info.path.is_file():
+        store = cls.open_for_workspace(info.path, cwd=cwd)
+        if store._header["id"] != info.session_id:
+            raise ValueError("所选会话已变化或不属于当前工作区，请重新选择")
+        return store
+
+    @classmethod
+    def open_for_workspace(cls, path: str | Path, *, cwd: str | Path) -> Self:
+        """打开指定工作区的非空会话，并校验当前分支的工具配对。"""
+        path = Path(path)
+        if path.is_symlink() or not path.is_file():
             raise ValueError("所选会话文件已变化，请重新选择")
-        store = cls.open(info.path)
-        if (
-            store._header["id"] != info.session_id
-            or Path(store._header["cwd"]) != Path(cwd).resolve()
-            or not store._entries
-        ):
+        store = cls.open(path)
+        if Path(store._header["cwd"]) != Path(cwd).resolve() or not store._entries:
             raise ValueError("所选会话已变化或不属于当前工作区，请重新选择")
         try:
             store._checked_target(store._leaf_id)
         except ValueError as error:
-            raise ValueError(f"{info.path} {error}") from error
+            raise ValueError(f"{path} {error}") from error
         return store
 
     @classmethod

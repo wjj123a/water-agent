@@ -5,7 +5,8 @@ import json
 import sys
 from collections.abc import Callable
 
-from water_agent.modes.print_mode import SubmitPrompt, final_reply_error, reply_text, write_stderr
+from water_agent.agent.result import AgentResult
+from water_agent.modes.print_mode import SubmitPrompt, write_stderr
 
 
 def write_json_stdout(line: str) -> None:
@@ -40,29 +41,30 @@ async def run_json_mode(
     """把事件实时交给调用方，结束时只附带本次最终回答和可用的用量。"""
     emit = JsonEventWriter(write)
     emit(session_header)
+    end = await run_json_task(submit, emit=emit, write_error=write_error)
+    return 0 if end["ok"] else 1
+
+
+async def run_json_task(
+    submit: SubmitPrompt, *, emit: Callable[[dict], None], write_error: Callable[[str], None],
+) -> dict:
+    """JSON 和 RPC 共用的任务生命周期。会话头由单次 JSON 模式输出。"""
     emit({"type": "agent_start"})
     try:
         history = await submit(on_event=emit)
     except asyncio.CancelledError:
         emit({"type": "agent_end", "ok": False, "stop_reason": "aborted", "text": ""})
         raise
-    except (RuntimeError, ValueError, OSError) as error:
-        emit({"type": "agent_end", "ok": False, "stop_reason": "error", "text": ""})
+    except Exception as error:
+        # 单个模型或适配器异常只结束本轮，RPC 仍需接收后续命令。
+        failure = {"type": "agent_end", "ok": False, "stop_reason": "error", "text": ""}
+        emit(failure)
         write_error(f"{error}\n")
-        return 1
+        return failure
 
-    diagnostic = final_reply_error(history)
-    reply = history[-1] if history and history[-1].get("role") == "assistant" else None
-    end = {
-        "type": "agent_end",
-        "ok": diagnostic is None,
-        "stop_reason": (reply.get("stop_reason") or "stop") if reply else "error",
-        "text": reply_text(reply) if reply else "",
-    }
-    if reply and reply.get("usage") is not None:
-        end["usage"] = reply["usage"]
+    result = AgentResult.from_history(history)
+    end = result.end_event()
     emit(end)
-    if diagnostic is not None:
-        write_error(diagnostic + "\n")
-        return 1
-    return 0
+    if result.error is not None:
+        write_error(result.error + "\n")
+    return end

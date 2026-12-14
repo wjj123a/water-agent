@@ -108,6 +108,11 @@ class AgentSession:
         }]
 
     @property
+    def session_file(self) -> Path | None:
+        """首次持久化前或纯内存模式下返回 None。"""
+        return self._store.path if self._store is not None else None
+
+    @property
     def leaf_id(self) -> str | None:
         """当前已保存的消息或压缩节点。"""
         return self._store.leaf_id if self._store is not None else None

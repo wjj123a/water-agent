@@ -1,9 +1,7 @@
 import argparse
 import asyncio
-import os
 import sys
 from functools import partial
-from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
@@ -13,6 +11,7 @@ from water_agent.config import load_settings, load_trust_file, resolve_project_t
 from water_agent.modes.interactive import run_interactive
 from water_agent.modes.json_mode import run_json_mode
 from water_agent.modes.print_mode import run_print_mode
+from water_agent.modes.rpc_mode import run_rpc_mode
 from water_agent.modes.streaming import write_stdout
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
@@ -21,18 +20,7 @@ from water_agent.resources import (
     load_system_prompt_files,
     process_file_arguments,
 )
-from water_agent.session_store import SessionInfo, SessionStore
-
-
-def _session_directory(cwd: Path, user_dir: Path, override: Path | None) -> Path:
-    """决定保存位置，等会话产生消息后再创建目录。"""
-    if override is not None:
-        return (cwd / override.expanduser()).resolve()
-
-    # cwd 已解析为绝对路径，Windows 下再统一大小写和分隔符。
-    workspace = os.path.normcase(str(cwd))
-    key = sha256(workspace.encode("utf-8")).hexdigest()[:16]
-    return user_dir / "sessions" / key
+from water_agent.session_store import SessionInfo, SessionStore, session_directory
 
 
 def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
@@ -79,6 +67,11 @@ async def start_interactive(model_name: str, *, stream: bool = True, **session_o
             await run_interactive(session, write_chunk=write_chunk)
 
 
+async def start_rpc(model_name: str, *, session_id: str, stream: bool, **session_options) -> int:
+    async with create_session(model_name, **session_options) as session:
+        return await run_rpc_mode(session, session_id=session_id, stream=stream)
+
+
 def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m water_agent")
     parser.add_argument("prompt", nargs="?", help="单次提问的提示词")
@@ -86,7 +79,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--print", "-p", dest="print_mode", action="store_true",
         help="运行一条任务，打印回答后退出。未提供提示词时可从标准输入读取。",
     )
-    parser.add_argument("--mode", choices=("text", "json"), help="单次输出格式，默认 text，json 逐行输出事件")
+    parser.add_argument("--mode", choices=("text", "json", "rpc"), help="默认 text，json 输出事件，rpc 持续收发 JSONL 命令和事件")
     parser.add_argument(
         "--interactive", action="store_true",
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
@@ -96,7 +89,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     )
     parser.add_argument(
         "--stream", action=argparse.BooleanOptionalAction,
-        help="实时显示回复，交互与 JSON 模式默认开启，单次文本提问默认关闭",
+        help="实时显示回复，交互、JSON 和 RPC 模式默认开启，单次文本提问默认关闭",
     )
     parser.add_argument("--model", help="指定本次模型，优先于会话记录和配置文件")
     parser.add_argument(
@@ -202,7 +195,10 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     if args.resume and args.no_session:
         parser.error("--resume 不能与 --no-session 同时使用")
-    explicit_print = args.print_mode or args.mode is not None
+    rpc = args.mode == "rpc"
+    if rpc and (args.interactive or args.print_mode or args.resume or args.prompt is not None or args.attachments):
+        parser.error("--mode rpc 从标准输入读取命令，不能同时使用 --interactive、--print、--resume、提示词或附件")
+    explicit_print = args.print_mode or args.mode in ("text", "json")
     if explicit_print and args.interactive:
         parser.error("打印模式不能与 --interactive 同时使用")
     if explicit_print and args.prompt is None:
@@ -221,7 +217,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     if args.interactive:
         if args.prompt is not None or args.attachments:
             parser.error("--interactive 模式请在启动后输入问题，不能同时传入提示词或附件")
-    elif args.prompt is None:
+    elif not rpc and args.prompt is None:
         parser.error("请提供 prompt 提示词，或使用 --interactive")
 
     try:
@@ -234,7 +230,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             file_args.append(attachment[1:])
         file_text, images = process_file_arguments(file_args, cwd=cwd)
         user_dir = Path.home() / ".water_agent"
-        session_dir = _session_directory(cwd, user_dir, args.session_dir)
+        session_dir = session_directory(cwd, user_dir, args.session_dir)
         initial_store = None
         if args.resume:
             selected = select_session(SessionStore.list_sessions(session_dir, cwd=cwd))
@@ -284,12 +280,12 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
         client_factory = AsyncOpenAI
 
-    json_header = None
-    if args.mode == "json":
-        json_header = initial_store.header if initial_store is not None else SessionStore.new_header(cwd)
+    session_header = None
+    if args.mode in ("json", "rpc"):
+        session_header = initial_store.header if initial_store is not None else SessionStore.new_header(cwd)
 
     def new_store() -> SessionStore:
-        return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd, header=json_header)
+        return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd, header=session_header)
 
     session_options = {
         "context_budget": context_budget,
@@ -302,11 +298,16 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "system_prompt": system_prompt,
     }
 
-    stream = (args.interactive or args.mode == "json") if args.stream is None else args.stream
+    stream = (args.interactive or args.mode in ("json", "rpc")) if args.stream is None else args.stream
     try:
         if args.model_input is not None:
             model_inputs[model_name] = args.model_input.split(",")
 
+        if rpc:
+            assert session_header is not None
+            return asyncio.run(start_rpc(
+                model_name, session_id=session_header["id"], stream=stream, model_inputs=model_inputs, **session_options,
+            ))
         if args.interactive:
             asyncio.run(start_interactive(
                 model_name, stream=stream, model_inputs=model_inputs, **session_options,
@@ -324,8 +325,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             stream_text=stream,
             **session_options,
         )
-        if json_header is not None:
-            return asyncio.run(run_json_mode(submit, session_header=json_header))
+        if session_header is not None:
+            return asyncio.run(run_json_mode(submit, session_header=session_header))
         return asyncio.run(run_print_mode(submit, stream=stream))
     except (RuntimeError, ValueError, OSError) as error:
         print(str(error), file=sys.stderr)
