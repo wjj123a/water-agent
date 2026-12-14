@@ -2,6 +2,7 @@ import copy
 import json
 from pathlib import Path
 
+from water_agent.packages import package_specs
 from water_agent.providers.model_registry import normalize_model_input
 
 
@@ -13,9 +14,10 @@ def merge_settings(
     project_trusted: bool = False,
 ) -> dict:
     # 1. 创建空字典
-    merged = {}
+    merged: dict = {}
 
     # 2. 根据信任状态确定参与合并的配置
+    layers: tuple[dict, ...]
     if project_trusted is True:
         layers = (user, project, cli)
     else:
@@ -25,7 +27,9 @@ def merge_settings(
     for layer in layers:
         for key, value in layer.items():
             # 4. 跳过值为 None 的字段
-            if value is not None:
+            if key == "packages" and value is not None:
+                merged[key] = [*merged.get(key, []), *value]
+            elif value is not None:
                 merged[key] = value
 
     # 5. 返回合并结果的深拷贝
@@ -35,7 +39,7 @@ def merge_settings(
 def load_settings_file(path: Path) -> dict:
     settings = _load_json_object(path)
 
-    for key in ("model_name", "base_url"):
+    for key in ("model_name", "base_url", "theme"):
         value = settings.get(key)
 
         if value is not None and not isinstance(value, str):
@@ -92,6 +96,10 @@ def load_settings(
         project = load_settings_file(
             workspace / ".water_agent" / "settings.json"
         )
+
+    for layer, base in ((user, user_dir), (project, workspace / ".water_agent")):
+        if "packages" in layer:
+            layer["packages"] = package_specs(layer["packages"], base)
 
     # 5. 合并配置
     return merge_settings(

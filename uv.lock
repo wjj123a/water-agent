@@ -1285,6 +1285,7 @@ name = "water-agent"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "mypy" },
@@ -1302,8 +1303,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.27.1,<1" },
     { name = "jsonschema", specifier = ">=4.20,<5" },
-    { name = "mcp", specifier = ">=1.24,<2" },
+    { name = "mcp", specifier = ">=1.30,<2" },
     { name = "mypy", specifier = ">=1.11" },
     { name = "openai", specifier = ">=3.66.0" },
     { name = "pillow", specifier = ">=12.0" },

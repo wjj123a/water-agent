@@ -1,0 +1,6 @@
+{
+  "packages": [
+    {"source": "../study", "enabled": true}
+  ],
+  "theme": "ocean"
+}

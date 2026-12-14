@@ -14,6 +14,7 @@ from water_agent.modes.json_mode import run_json_mode
 from water_agent.modes.print_mode import run_print_mode
 from water_agent.modes.rpc_mode import run_rpc_mode
 from water_agent.modes.streaming import write_stdout
+from water_agent.packages import PackageResources, discover_packages, package_specs
 from water_agent.prompt_templates import discover_prompt_templates
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
@@ -25,6 +26,7 @@ from water_agent.resources import (
 )
 from water_agent.session_store import SessionInfo, SessionStore, session_directory
 from water_agent.skills import discover_skills
+from water_agent.themes import Theme, discover_themes, terminal_colors_enabled
 
 
 def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
@@ -57,18 +59,30 @@ def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
         print(f"请输入 1 到 {len(sessions)} 之间的编号。", file=sys.stderr)
 
 
-async def start_interactive(model_name: str, *, stream: bool = True, **session_options) -> None:
+async def start_interactive(
+    model_name: str, *, stream: bool = True, packages: PackageResources | None = None,
+    themes: dict[str, Theme] | None = None, theme_name: str = "system", **session_options,
+) -> None:
     write_chunk = write_stdout if stream else None
     async with create_session(model_name, **session_options) as session:
-        if sys.stdin.isatty() and sys.stdout.isatty():
+        tty = sys.stdin.isatty() and sys.stdout.isatty()
+        color = terminal_colors_enabled(tty)
+        interact = partial(run_interactive, session, write_chunk=write_chunk, packages=packages,
+                           themes=themes, theme_name=theme_name, color=color)
+        if tty:
             from prompt_toolkit import PromptSession
+            from prompt_toolkit.formatted_text import ANSI
             from prompt_toolkit.patch_stdout import patch_stdout
 
             terminal = PromptSession[str]()
-            with patch_stdout():
-                await run_interactive(session, read_line=terminal.prompt_async, write_chunk=write_chunk)
+
+            async def read_line(prompt: str) -> str:
+                return await terminal.prompt_async(ANSI(prompt) if color else prompt)
+
+            with patch_stdout(raw=color):
+                await interact(read_line=read_line)
         else:
-            await run_interactive(session, write_chunk=write_chunk)
+            await interact()
 
 
 async def start_rpc(model_name: str, *, session_id: str, stream: bool, **session_options) -> int:
@@ -90,6 +104,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
              "/model 查看或切换模型，/tree 查看并切换分支，/fork 复制所选节点之前的历史，"
              "/compact [--keep N] [摘要重点] 手动压缩，默认保留约 20000 个 token，"
              "/skills 查看技能，/skill:名称 [请求] 加载技能，/prompts 查看提示词模板，"
+             "/packages 查看资源包，/theme [名称] 查看或切换主题，"
              "/new 重置，/exit 退出",
     )
     parser.add_argument(
@@ -153,13 +168,18 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         help="跳过 AGENTS.md、CLAUDE.md 等目录说明，保留基础和追加提示词",
     )
     parser.add_argument("--no-skills", action="store_true", help="本次不发现用户和项目技能")
+    package_flags = parser.add_mutually_exclusive_group()
+    package_flags.add_argument("--package", action="append", metavar="DIR",
+                               help="本次加载可信本地资源包及其 Python 扩展，相对工作区，可重复")
+    package_flags.add_argument("--no-packages", action="store_true", help="本次跳过所有配置的资源包")
+    parser.add_argument("--use-theme", "--theme", dest="theme", metavar="NAME", help="本次交互使用指定的终端主题")
     parser.add_argument(
         "-e", "--extension", action="append", type=Path, metavar="FILE.py",
         help="在进程内运行指定的可信 Python 扩展，可重复指定，路径相对工作区",
     )
     parser.add_argument(
         "--mcp-config", type=Path, metavar="FILE",
-        help="加载指定的可信 MCP JSON 配置并启动本地 stdio 服务，路径相对工作区",
+        help="加载可信的 MCP JSON 配置，连接 stdio 或 Streamable HTTP 服务，路径相对工作区",
     )
     templates = parser.add_mutually_exclusive_group()
     templates.add_argument("--prompt-template", action="append", type=Path, metavar="PATH",
@@ -168,11 +188,11 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     trust = parser.add_mutually_exclusive_group()
     trust.add_argument(
         "--approve", dest="trust_override", action="store_const", const=True,
-        help="仅本次允许加载项目配置、系统提示词、技能和提示词模板",
+        help="仅本次信任项目，加载项目配置、提示词、技能、主题及配置包中的 Python 扩展",
     )
     trust.add_argument(
         "--no-approve", dest="trust_override", action="store_const", const=False,
-        help="仅本次跳过项目配置、系统提示词、技能和提示词模板的自动加载",
+        help="仅本次跳过项目配置、系统提示词、技能、模板、主题和资源包的自动加载",
     )
     parser.add_argument("attachments", nargs="*", metavar="@FILE")
     group = parser.add_mutually_exclusive_group()
@@ -263,6 +283,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             "model_name": AGNES_TEST_MODEL if args.agnes and args.model is None else args.model,
             "base_url": AGNES_CN_BASE_URL if args.agnes else args.base_url,
             "enabled_tools": args.enabled_tools,
+            "theme": args.theme,
         }
         settings = load_settings(cwd, cli, project_trusted=trusted, user_dir=user_dir)
         mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if args.mcp_config else None
@@ -278,11 +299,25 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         def warn(message: str) -> None:
             print(message, file=sys.stderr)
 
+        specs = settings.get("packages", []) + package_specs(args.package or [], cwd)
+        packages = discover_packages([] if args.no_packages else specs, warn)
+        extensions = [*packages.extensions, *(args.extension or [])]
+        themes = {}
+        theme_name = settings.get("theme", "system")
+        if args.interactive:
+            theme_dirs = [user_dir / "themes"]
+            if trusted:
+                theme_dirs.append(cwd / ".water_agent" / "themes")
+            themes = discover_themes(theme_dirs + packages.themes, warn)
+            if theme_name not in themes:
+                warn(f"未知主题 {theme_name}，使用 system")
+                theme_name = "system"
         skills = {} if args.no_skills else discover_skills(
-            cwd, user_dir=user_dir, project_trusted=trusted, warn=warn,
+            cwd, user_dir=user_dir, project_trusted=trusted, paths=packages.skills, warn=warn,
         )
         prompt_templates = {} if args.no_prompt_templates else discover_prompt_templates(
-            cwd, user_dir=user_dir, project_trusted=trusted, paths=args.prompt_template, warn=warn,
+            cwd, user_dir=user_dir, project_trusted=trusted,
+            paths=[*(args.prompt_template or []), *packages.prompts], warn=warn,
         )
         # 文本附件会在提问前插入文件块，先展开原始提示词中的命令。
         if file_text and args.prompt:
@@ -299,7 +334,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         model_inputs.setdefault(model_name, ["text"])
     if initial_store is not None and args.model is None and initial_store.model_name is not None:
         saved = initial_store.model_name
-        if saved not in model_inputs and not ("::" in saved and args.extension):
+        if saved not in model_inputs and not ("::" in saved and extensions):
             print(f"历史模型 {saved} 不在当前候选列表，请用 --model 显式指定模型", file=sys.stderr)
             return 1
         model_name = saved
@@ -330,7 +365,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "system_prompt": system_prompt,
         "skills": skills,
         "prompt_templates": prompt_templates,
-        "extensions": args.extension,
+        "extensions": extensions or None,
         "mcp_servers": mcp_servers,
     }
 
@@ -346,7 +381,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             ))
         if args.interactive:
             asyncio.run(start_interactive(
-                model_name, stream=stream, model_inputs=model_inputs, **session_options,
+                model_name, stream=stream, model_inputs=model_inputs, packages=packages,
+                themes=themes, theme_name=theme_name, **session_options,
             ))
             return 0
 

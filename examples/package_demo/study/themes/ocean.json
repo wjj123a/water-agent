@@ -1,0 +1,11 @@
+{
+  "name": "ocean",
+  "colors": {
+    "user": "#C4B5FD",
+    "assistant": "#38BDF8",
+    "tool": "#FBBF24",
+    "success": "#34D399",
+    "error": "#FB7185",
+    "notice": "#94A3B8"
+  }
+}

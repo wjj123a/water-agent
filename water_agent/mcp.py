@@ -1,4 +1,4 @@
-"""把显式配置的本地 MCP 服务映射为会话内的扩展工具。"""
+"""将显式配置的 stdio 或 Streamable HTTP 服务接入同一套 MCP 会话。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,17 +24,28 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class McpServer:
-    command: str
+    command: str | None = None
     args: tuple[str, ...] = ()
     timeout: float = 60
+    url: str | None = field(default=None, kw_only=True)
+    headers: dict[str, str] = field(default_factory=dict, kw_only=True, repr=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.command, str) or not self.command.strip():
-            raise ValueError("MCP command 必须是非空的可执行文件名")
-        if not isinstance(self.args, tuple) or not all(isinstance(arg, str) for arg in self.args):
-            raise ValueError("MCP args 必须只包含字符串")
         if type(self.timeout) not in (int, float) or not math.isfinite(self.timeout) or self.timeout <= 0:
             raise ValueError("MCP timeout 必须是正数，单位为秒")
+        if self.url is not None:
+            from water_agent.mcp_http import validate_endpoint
+
+            if self.command is not None or self.args:
+                raise ValueError("MCP url 不能与 command 或 args 一起使用")
+            validate_endpoint(self.url, self.headers)
+        else:
+            if not isinstance(self.command, str) or not self.command.strip():
+                raise ValueError("MCP command 必须是非空的可执行文件名")
+            if not isinstance(self.args, tuple) or not all(isinstance(arg, str) for arg in self.args):
+                raise ValueError("MCP args 必须只包含字符串")
+            if self.headers:
+                raise ValueError("stdio 服务不接受 HTTP headers")
 
 
 def load_mcp_config(path: Path) -> dict[str, McpServer]:
@@ -43,11 +54,19 @@ def load_mcp_config(path: Path) -> dict[str, McpServer]:
         raise ValueError(f"{path} 需要 mcpServers 对象")
     servers = {}
     for name, entry in data["mcpServers"].items():
-        if not isinstance(entry, dict) or entry.get("type", "stdio") != "stdio" or "command" not in entry:
-            raise ValueError(f"MCP 服务 {name} 需要本地 stdio command")
-        unknown = entry.keys() - {"type", "command", "args", "timeout"}
+        if not isinstance(entry, dict) or ("url" in entry) == ("command" in entry):
+            raise ValueError(f"MCP 服务 {name} 需要指定 command 或 url 其中一项")
+        http = "url" in entry
+        if "type" in entry and entry["type"] not in (("http", "streamable-http") if http else ("stdio",)):
+            raise ValueError(f"MCP 服务 {name} 的 type 与传输方式不匹配")
+        allowed = {"url", "headers"} if http else {"command", "args"}
+        unknown = entry.keys() - allowed - {"type", "timeout"}
         if unknown:
             raise ValueError(f"MCP 服务 {name} 暂不支持字段 {', '.join(sorted(unknown))}")
+        if http:
+            servers[name] = McpServer(url=entry["url"], headers=entry.get("headers", {}),
+                                      timeout=entry.get("timeout", 60))
+            continue
         args = entry.get("args", [])
         if not isinstance(args, list):
             raise ValueError(f"MCP 服务 {name} 的 args 必须是数组")
@@ -90,14 +109,22 @@ def _register_tool(api: ExtensionAPI, client: ClientSession, name: str, tool: To
 
 
 async def _open(stack: AsyncExitStack, server: McpServer, cwd: Path) -> Connection:
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+    from mcp import ClientSession
 
-    params = StdioServerParameters(
-        command=sys.executable if server.command == "python" else server.command,
-        args=list(server.args), cwd=cwd,
-    )
-    read, write = await stack.enter_async_context(stdio_client(params, errlog=sys.__stderr__ or sys.stderr))
+    if server.url is not None:
+        from water_agent.mcp_http import open_http
+
+        read, write = await open_http(stack, server.url, server.headers, server.timeout)
+    else:
+        from mcp import StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        assert server.command is not None
+        params = StdioServerParameters(
+            command=sys.executable if server.command == "python" else server.command,
+            args=list(server.args), cwd=cwd,
+        )
+        read, write = await stack.enter_async_context(stdio_client(params, errlog=sys.__stderr__ or sys.stderr))
     client = await stack.enter_async_context(
         ClientSession(read, write, read_timeout_seconds=timedelta(seconds=server.timeout))
     )

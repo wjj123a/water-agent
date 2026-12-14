@@ -10,7 +10,9 @@ from water_agent.mcp_context import is_mcp_command
 from water_agent.modes.events import EventDispatcher
 from water_agent.modes.streaming import TextStreamPrinter, ToolStatusPrinter, write_stdout_line
 from water_agent.modes.tree import build_tree_rows
+from water_agent.packages import PackageResources
 from water_agent.skills import expand_skill_command
+from water_agent.themes import SYSTEM, Theme
 
 
 Reader = Callable[[str], str | Awaitable[str]]
@@ -58,10 +60,24 @@ async def run_interactive(
     read_line: Reader = input,
     write_line: Callable[[str], None] = write_stdout_line,
     write_chunk: Callable[[str], None] | None = None,
+    packages: PackageResources | None = None,
+    themes: dict[str, Theme] | None = None,
+    theme_name: str = "system",
+    color: bool = False,
 ) -> None:
+    available = {"system": SYSTEM, **(themes or {})}
+    theme = available.get(theme_name, SYSTEM)
+
+    def plain(value: str) -> str:
+        # 终端开启原始颜色输出时，只允许界面生成转义符。
+        return value.replace("\x1b", "?") if color else value
+
+    def paint(role: str, value: str) -> str:
+        return theme.paint(role, plain(value)) if color else value
+
     def print_answer(event: dict) -> None:
         if "text" in event:
-            write_line(f"Agent：{event['text']}")
+            write_line(paint("assistant", "Agent：") + plain(event["text"]))
 
     def print_compaction(event: dict) -> None:
         if event["type"] == "context_overflow":
@@ -71,37 +87,46 @@ async def run_interactive(
         elif event["node_id"] is not None:
             notify("自动压缩完成，继续当前任务。")
 
-    tool_printer = ToolStatusPrinter(write_line)
+    def print_tool(event: dict) -> None:
+        role = "tool"
+        if event["type"] == "tool_execution_end":
+            role = "error" if event["is_error"] or event.get("cancelled") else "success"
+        ToolStatusPrinter(lambda line: write_line(paint(role, line)))(event)
+
     handlers: dict[str, Callable[[dict], None]] = {
-        "tool_execution_start": tool_printer,
-        "tool_execution_end": tool_printer,
+        "tool_execution_start": print_tool,
+        "tool_execution_end": print_tool,
         "message_end": print_answer,
         "context_overflow": print_compaction,
         "auto_compaction_start": print_compaction,
         "auto_compaction_end": print_compaction,
     }
-    printer = TextStreamPrinter(write_chunk, prefix="Agent：") if write_chunk is not None else None
+    printer = TextStreamPrinter(write_chunk, prefix=paint("assistant", "Agent：")) if write_chunk is not None else None
     if printer is not None:
-        handlers["text_delta"] = printer
+        def print_delta(event: dict) -> None:
+            assert printer is not None
+            printer({**event, "delta": plain(event["delta"])})
+
+        handlers["text_delta"] = print_delta
         handlers["message_end"] = printer
     handle_event = EventDispatcher(handlers)
 
-    def notify(value: str) -> None:
+    def notify(value: str, role: str = "notice") -> None:
         if printer is not None:
             printer.finish_line()
-        write_line(value)
+        write_line(paint(role, value))
 
     async def submit(text: str) -> None:
         try:
             history = await session.prompt(text, on_event=handle_event, stream_text=printer is not None)
         except Exception as error:
-            notify(f"错误：{error}")
+            notify(f"错误：{error}", "error")
             return
 
         reply = history[-1]
         if reply.get("stop_reason") in ("error", "aborted"):
             reason = reply.get("error_message") or "模型请求失败或中止"
-            notify(f"错误：{reason}")
+            notify(f"错误：{reason}", "error")
 
     # 压缩期间没有运行中的 Agent 消费引导消息，先单独收集待发输入。
     compaction_queue: list[tuple[str, bool]] | None = None
@@ -145,7 +170,7 @@ async def run_interactive(
                 running = None
             if reading is None:
                 prompt = "节点编号（回车或 q 取消）> " if tree_rows else "你："
-                reading = asyncio.create_task(_read_input(read_line, prompt))
+                reading = asyncio.create_task(_read_input(read_line, paint("user", prompt)))
             if running is not None:
                 await asyncio.wait((reading, running), return_when=asyncio.FIRST_COMPLETED)
                 if running.done():
@@ -187,6 +212,27 @@ async def run_interactive(
                     notify(message)
                 continue
             if not command:
+                continue
+            if command == "/packages":
+                if packages is None or not (packages.active or packages.disabled):
+                    notify("当前没有配置资源包。")
+                else:
+                    for root in packages.active:
+                        notify(f"已启用 {root}")
+                    for root in packages.disabled:
+                        notify(f"已禁用 {root}")
+                continue
+            if command.split(maxsplit=1)[0] == "/theme":
+                options = command.split(maxsplit=1)
+                if len(options) == 1:
+                    notify(f"当前主题：{theme.name}，可选主题：{', '.join(available)}")
+                elif options[1] not in available:
+                    notify(f"未知主题 {options[1]}，输入 /theme 查看可选主题。", "error")
+                else:
+                    theme = available[options[1]]
+                    if printer is not None:
+                        printer.prefix = paint("assistant", "Agent：")
+                    notify(f"当前主题：{theme.name}（仅本次会话）")
                 continue
             if command == "/prompts":
                 if not session.prompt_templates:
@@ -237,7 +283,7 @@ async def run_interactive(
                     else:
                         notify("复制到新会话（不含选中节点）" if tree_action == "/fork" else "会话树")
                         for _, line in tree_rows:
-                            write_line(line)
+                            write_line(plain(line))
                 elif command == "/new":
                     session.reset()
                     notify("已开始新会话。")

@@ -1,4 +1,6 @@
-"""由 Water Agent 作为独立进程启动，标准输出留给 MCP 协议。"""
+"""默认由 Water Agent 通过 stdio 启动，也可用 --http 独立监听本机回环地址。"""
+
+import argparse
 
 from mcp.server.fastmcp import FastMCP
 
@@ -30,4 +32,12 @@ def add(a: int, b: int) -> int:
 
 
 if __name__ == "__main__":
-    server.run(transport="stdio")
+    parser = argparse.ArgumentParser(description="Water Agent 数学 MCP 演示服务")
+    parser.add_argument("--http", action="store_true", help="启动 Streamable HTTP 服务")
+    parser.add_argument("--port", type=int, default=8000, help="HTTP 端口，默认 8000")
+    args = parser.parse_args()
+    if args.http:
+        server.settings.port = args.port
+        server.run(transport="streamable-http")
+    else:
+        server.run(transport="stdio")

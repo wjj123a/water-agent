@@ -18,7 +18,8 @@ class PromptTemplate:
     argument_hint: str | None = None
 
 
-_RESERVED = {"exit", "cancel", "new", "tree", "fork", "model", "compact", "follow", "steer", "skills", "prompts"}
+_RESERVED = {"exit", "cancel", "new", "tree", "fork", "model", "compact", "follow", "steer",
+             "skills", "prompts", "packages", "theme"}
 _PLACEHOLDER = re.compile(
     r"\$\{(?P<target>[0-9]+|ARGUMENTS|@):-(?P<default>[^}]*)\}"
     r"|\$\{@:(?P<start>[0-9]+)(?::(?P<length>[0-9]+))?\}"

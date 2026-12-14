@@ -55,13 +55,15 @@ def _skill_files(root: Path, warn: Callable[[str], None]) -> Iterator[Path]:
 def discover_skills(
     cwd: str | Path, *, user_dir: str | Path | None = None,
     project_trusted: bool = False, warn: Callable[[str], None] | None = None,
+    paths: list[Path] | None = None,
 ) -> dict[str, Skill]:
-    """先扫描用户技能，再扫描可信项目。重名时保留先发现的技能。"""
+    """依次扫描用户、可信项目和资源包。重名时保留先发现的技能。"""
     user = Path(user_dir).expanduser().absolute() if user_dir is not None else Path.home() / ".water_agent"
     roots = [user / "skills", user.parent / ".agents" / "skills"]
     if project_trusted:
         workspace = Path(cwd).expanduser().resolve()
         roots.extend([workspace / ".water_agent" / "skills", workspace / ".agents" / "skills"])
+    roots.extend(paths or [])
     report = warn if warn is not None else lambda message: None
     skills: dict[str, Skill] = {}
     for root in dict.fromkeys(roots):

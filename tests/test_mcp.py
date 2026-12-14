@@ -157,7 +157,7 @@ class McpTests(_McpCase):
     def test_reject_bad_config_before_starting_any_server(self):
         path = self.root / "mcp.json"
         for entry in ({"command": ""}, {"command": "python", "args": "server.py"},
-                      {"command": "python", "timeout": -1}, {"url": "https://example.org"}):
+                      {"command": "python", "timeout": -1}, {"command": "python", "url": "https://example.org"}):
             path.write_text(json.dumps({"mcpServers": {"math": entry}}), encoding="utf-8")
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 load_mcp_config(path)
