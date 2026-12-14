@@ -118,8 +118,10 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("broken", err)
         self.assertNotIn("broken", out)
-        self.assertEqual([json.loads(line)["type"] for line in out.splitlines()],
-                         ["session", "agent_start", "message_end", "agent_end"])
+        self.assertEqual([json.loads(line)["type"] for line in out.splitlines()], [
+            "session", "agent_start", "turn_start", "message_start", "message_update",
+            "message_end", "turn_end", "agent_end",
+        ])
 
     def invoke(self, args, *responses, stdin=""):
         create = AsyncMock(side_effect=responses)

@@ -7,7 +7,9 @@ from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
+from typing import Literal
 
+from water_agent.agent.messages import validate_text_result
 from water_agent.prompt_templates import is_reserved_command
 from water_agent.tools.registry import BUILTIN_TOOL_NAMES
 
@@ -31,6 +33,7 @@ class ExtensionAPI:
     def __init__(self, cwd: Path):
         self.cwd = cwd
         self.tools: dict[str, tuple[dict, Tool]] = {}
+        self.sequential_tools: set[str] = set()
         self.validators: dict[str, Callable[[object], dict]] = {}
         self.commands: dict[str, Command] = {}
         self.providers: dict[str, Provider] = {}
@@ -40,6 +43,7 @@ class ExtensionAPI:
 
     def register_tool(
         self, definition: dict, execute: Tool, *, validator: Callable[[object], dict] | None = None,
+        execution_mode: Literal["parallel", "sequential"] = "parallel",
     ) -> None:
         name = definition.get("name", "")
         _check_registration(name, execute, self.tools)
@@ -48,7 +52,11 @@ class ExtensionAPI:
         params = definition.get("parameters")
         if not isinstance(params, dict) or params.get("type") != "object":
             raise ValueError(f"{name} 需要 object 类型的 parameters")
+        if execution_mode not in ("parallel", "sequential"):
+            raise ValueError(f"{name} 的 execution_mode 必须是 parallel 或 sequential")
         self.tools[name] = deepcopy(definition), execute
+        if execution_mode == "sequential":
+            self.sequential_tools.add(name)
         if validator is not None:
             self.validators[name] = validator
 
@@ -112,6 +120,7 @@ class ExtensionAPI:
             self._handlers.clear()
             self.commands.clear()
             self.tools.clear()
+            self.sequential_tools.clear()
             self.validators.clear()
             self.providers.clear()
 
@@ -135,12 +144,3 @@ class ExtensionAPI:
             if handler is not None:
                 return handler, args[0] if args else ""
         return None
-
-
-def validate_text_result(result: object) -> list[dict]:
-    if not isinstance(result, list) or not all(
-        isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
-        for block in result
-    ):
-        raise ValueError("扩展工具必须返回文本块列表")
-    return [{"type": "text", "text": block["text"]} for block in result]

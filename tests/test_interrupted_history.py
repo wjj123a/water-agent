@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from pathlib import Path
@@ -124,6 +125,11 @@ class InterruptedHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.path.read_bytes(), original)
 
     async def test_duplicate_call_id_is_not_an_interrupted_tail(self):
-        self.store.append_message(batch("same", "same"))
-        with self.assertRaisesRegex(ValueError, "重复"):
-            AgentSession(AsyncMock(), {}, initial_store=self.store)
+        self.store.append_message(batch("same", "other"))
+        rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()]
+        rows[-1]["message"] = batch("same", "same")
+        damaged = b"".join((json.dumps(row) + "\n").encode() for row in rows)
+        self.path.write_bytes(damaged)
+        with self.assertRaisesRegex(ValueError, "第 3 行.*重复"):
+            SessionStore.open(self.path)
+        self.assertEqual(self.path.read_bytes(), damaged)

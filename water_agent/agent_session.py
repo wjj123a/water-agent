@@ -1,12 +1,13 @@
-import asyncio
 import inspect
 from collections import deque
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
+from water_agent.agent.events import event_scope
 from water_agent.agent.loop import run_agent
-from water_agent.agent.messages import is_failed_reply
+from water_agent.agent.messages import has_images, is_failed_reply
 from water_agent.agent.result import AgentResult
 from water_agent.compaction import (
     ContextBudget, ContextBudgetExceeded, estimate_context_tokens, generate_summary, prepare_compaction,
@@ -14,6 +15,7 @@ from water_agent.compaction import (
 from water_agent.prompt_templates import PromptTemplate
 from water_agent.extensions import ExtensionAPI
 from water_agent.mcp_context import McpContext, is_mcp_command
+from water_agent.providers.model_registry import ModelSpec, RegisteredModel, require_image_input
 from water_agent.resources import expand_user_input
 from water_agent.session_store import SessionContext, SessionStore, build_session_context
 from water_agent.skills import Skill, format_skills_for_prompt
@@ -33,6 +35,7 @@ class AgentSession:
         store_factory: Callable[[], SessionStore] | None = None,
         initial_store: SessionStore | None = None,
         context_budget: ContextBudget | None = None,
+        auto_compact: bool = True,
         skills: dict[str, Skill] | None = None,
         prompt_templates: dict[str, PromptTemplate] | None = None,
         extensions: ExtensionAPI | None = None,
@@ -44,7 +47,9 @@ class AgentSession:
         self.tools = tools
         self.tool_definitions = tool_definitions
         self.tool_execution = tool_execution
-        self.context_budget = context_budget
+        self._budget_override = context_budget
+        self._auto_compact = auto_compact
+        self.context_budget = self._budget_for(model)
         self.mcp = mcp
         self.skills = dict(skills or {})
         self.prompt_templates = dict(prompt_templates or {})
@@ -97,18 +102,25 @@ class AgentSession:
         self._steering.clear()
         self._follow_ups.clear()
 
-    @staticmethod
-    def _has_images(messages: list[dict]) -> bool:
-        return any(
-            block["type"] == "image"
-            for message in messages
-            if message["role"] == "user"
-            for block in message["content"]
-        )
-
     @property
     def requires_images(self) -> bool:
-        return self._has_images(self.messages)
+        return has_images(self.messages)
+
+    @property
+    def model_spec(self) -> ModelSpec | None:
+        return self.model.spec if isinstance(self.model, RegisteredModel) else None
+
+    def _budget_for(self, model: Callable) -> ContextBudget | None:
+        """每次从原始设置计算，切回大窗口时不会沿用小窗口的限制。"""
+        budget = self._budget_override
+        window = model.spec.context_window if isinstance(model, RegisteredModel) else None
+        if window is None:
+            return budget
+        if budget is None:
+            return ContextBudget(window, auto_compact=self._auto_compact)
+        if budget.context_window > window:
+            return replace(budget, context_window=window)
+        return budget
 
     def set_model(self, name: str) -> None:
         if self._running:
@@ -123,12 +135,14 @@ class AgentSession:
             return
 
         selected = self._resolve_model(name, self.requires_images)
+        budget = self._budget_for(selected)
         # 先补写旧模型的消息，再保存新选择。写入失败时仍使用原适配器。
         self._save_pending_messages()
         if self._store is not None:
             self._store.append_model_change(name)
         self.model = selected
         self.model_name = name
+        self.context_budget = budget
 
     def _initial_messages(self) -> list[dict]:
         if not self._system_prompt:
@@ -167,7 +181,7 @@ class AgentSession:
     def _messages_for_path(self, rows: list[dict]) -> list[dict]:
         messages = self._initial_messages()
         messages.extend(build_session_context(rows).to_messages())
-        if self._resolve_model is not None and self.model_name is not None and self._has_images(messages):
+        if self._resolve_model is not None and self.model_name is not None and has_images(messages):
             self._resolve_model(self.model_name, True)
         return messages
 
@@ -325,6 +339,34 @@ class AgentSession:
         if self._running:
             raise RuntimeError("当前会话正在处理上一条输入，请使用 steer() 或 follow_up() 排队")
 
+        if images and self.model_spec is not None:
+            require_image_input(self.model_name or self.model_spec.model_id, self.model_spec.input_types)
+        api = self.extensions
+        if api is not None:
+            observer = on_event
+            stream_text = stream_text and observer is not None
+
+            def forward(event: dict) -> None:
+                api.emit(event)
+                if observer is not None:
+                    observer(event)
+
+            on_event = forward
+
+        self._running = True
+        try:
+            with event_scope(on_event, "agent") as end:
+                history = await self._prompt(text, images, on_event, stream_text)
+                if on_event is not None:
+                    end.update(AgentResult.from_history(history).end_event())
+                return history
+        finally:
+            self._running = False
+
+    async def _prompt(
+        self, text: str, images: list[dict[str, str]] | None,
+        on_event: Callable[[dict], None] | None, stream_text: bool,
+    ) -> list[dict]:
         api = self.extensions
         mcp_command = is_mcp_command(text)
         mcp = self.mcp if mcp_command else None
@@ -337,8 +379,7 @@ class AgentSession:
         if command is not None or (mcp is not None and not expand_mcp):
             if images:
                 raise ValueError("扩展命令只接受文本参数")
-            self._running = True
-            try:
+            with event_scope(on_event, "message") as end:
                 output: str | Awaitable[str]
                 if mcp is not None:
                     output = await mcp.preview(text)
@@ -356,24 +397,15 @@ class AgentSession:
                 if on_event is not None:
                     if stream_text:
                         on_event({"type": "text_delta", "delta": output})
-                    on_event({"type": "message_end"} if stream_text else {"type": "message_end", "text": output})
+                    else:
+                        end["text"] = output
+                    on_event({"type": "message_update", "characters": len(output)})
+                end["stop_reason"] = "stop"
                 # 直接交给输出层，不把本地命令及结果写入模型历史。
                 return [*self.messages, {"role": "assistant", "content": [{"type": "text", "text": output}],
                                          "stop_reason": "stop"}]
-            finally:
-                self._running = False
 
         budget = self.context_budget
-        if api is not None:
-            observer = on_event
-            stream_text = stream_text and observer is not None
-
-            def forward(event: dict) -> None:
-                api.emit(event)
-                if observer is not None:
-                    observer(event)
-
-            on_event = forward
 
         async def compact_context(history: list[dict], completed_count: int) -> list[dict] | None:
             if budget is None:
@@ -386,11 +418,7 @@ class AgentSession:
             node_id = await self._compact_saved(budget.auto_keep_tokens, pending=pending, on_event=on_event)
             return [*self.messages, *pending] if node_id is not None else None
 
-        self._running = True
-        end_event: dict = {"type": "agent_end", "ok": False, "stop_reason": "error"}
         try:
-            if api is not None:
-                api.emit({"type": "agent_start"})
             # 外部模板可能包含多条示例对话，按原角色传递，不递归执行正文中的命令。
             inputs = await mcp.expand(text) if mcp is not None else [self._user_message(text, images)]
             # 如果上一次写入失败，先补齐历史，避免重跑模型和工具。
@@ -409,15 +437,11 @@ class AgentSession:
                 compact_context=compact_context if self._store is not None or self._store_factory is not None else None,
                 extensions=api,
                 on_tool_batch_completed=self._commit_tool_batch,
+                emit_agent_events=False,
             )
             self.messages = history
             self._save_pending_messages()
-            if api is not None:
-                end_event = AgentResult.from_history(history).end_event()
             return history
-        except asyncio.CancelledError:
-            end_event["stop_reason"] = "aborted"
-            raise
         except ContextBudgetExceeded as error:
             if error.completed_history is not None:
                 self.messages = error.completed_history
@@ -425,6 +449,3 @@ class AgentSession:
             raise
         finally:
             self._clear_queues()
-            self._running = False
-            if api is not None:
-                api.emit(end_event)

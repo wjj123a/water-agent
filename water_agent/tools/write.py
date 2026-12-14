@@ -1,5 +1,6 @@
-import asyncio
 from pathlib import Path
+
+from water_agent.tools.file_mutation import mutate_file
 
 
 WRITE_TOOL_DEFINITION = {
@@ -26,7 +27,7 @@ def create_write_tool(cwd: str | Path):
 
     async def write(path: str, content: str) -> list[dict[str, str]]:
         target = workspace / path
-        await asyncio.to_thread(write_file, target, content)
+        await mutate_file(target, lambda file: write_file(file, content))
         return [{"type": "text", "text": f"Successfully wrote to {path}"}]
 
     return write

@@ -4,7 +4,12 @@
 def _summary(message: dict) -> str:
     """生成单行预览，省略工具参数、工具结果正文和图片数据。"""
     if message["role"] == "tool_result":
-        status = "失败" if message.get("is_error") else "完成"
+        if message.get("status") == "skipped":
+            status = "已跳过"
+        elif message.get("status") == "unknown" or message.get("is_synthetic") or "is_error" not in message:
+            status = "结果未知"
+        else:
+            status = "失败" if message["is_error"] else "完成"
         value = f"工具：{message.get('tool_name', '未知')}（{status}）"
     else:
         role = "用户" if message["role"] == "user" else "助手"

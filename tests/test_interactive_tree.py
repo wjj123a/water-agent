@@ -25,6 +25,19 @@ def node(entry_id, message, *children):
 
 
 class TreeDisplayTests(unittest.TestCase):
+    def test_tool_preview_distinguishes_legacy_and_interrupted_results(self):
+        from water_agent.modes.tree import build_tree_rows
+
+        base = {**text("tool_result", "原文"), "tool_name": "read", "tool_call_id": "r"}
+        for fields, label in [
+            ({}, "结果未知"), ({"is_error": False}, "完成"), ({"is_error": True}, "失败"),
+            ({"is_error": True, "is_synthetic": True, "status": "unknown"}, "结果未知"),
+            ({"is_error": True, "is_synthetic": True, "status": "skipped"}, "已跳过"),
+        ]:
+            with self.subTest(fields=fields):
+                rows = build_tree_rows([node("r", {**base, **fields})], None)
+                self.assertEqual(rows, [("r", f"1. 工具：read（{label}）")])
+
     def test_depth_first_order_connectors_and_single_line_previews(self):
         from water_agent.modes.tree import build_tree_rows
 

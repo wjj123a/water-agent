@@ -2,6 +2,8 @@ import json
 import math
 from collections.abc import Callable
 
+from water_agent.agent.messages import validate_message
+
 
 def _finite_float(value: str) -> float:
     number = float(value)
@@ -150,20 +152,21 @@ async def collect_text_stream(response, *, on_text_delta: Callable[[str], None] 
     return build_assistant_message(content, stop_reason, usage)
 
 
-def encode_message(message):
-    role = message["role"]
-    blocks = message["content"]
+def encode_message(message: object) -> dict:
+    checked = validate_message(message)
+    role = checked["role"]
+    blocks = checked["content"]
     if role == "user" and any(block["type"] == "image" for block in blocks):
         return {"role": role, "content": _encode_multimodal_content(blocks)}
 
     text = "".join(block["text"] for block in blocks if block["type"] == "text")
-    if role == "tool_result":
+    if checked["role"] == "tool_result":
         return {
             "role": "tool",
-            "tool_call_id": message["tool_call_id"],
+            "tool_call_id": checked["tool_call_id"],
             "content": text,
         }
-    encoded = {"role": role, "content": text}
+    encoded: dict = {"role": role, "content": text}
     calls = [block for block in blocks if block["type"] == "tool_call"]
     if calls:
         encoded["content"] = text or None
@@ -189,12 +192,8 @@ def _encode_multimodal_content(blocks):
             if block["text"]:
                 parts.append({"type": "text", "text": block["text"]})
         elif block["type"] == "image":
-            mime_type = block.get("mime_type")
-            data = block.get("data")
-            if not isinstance(mime_type, str) or not mime_type.startswith("image/"):
-                raise ValueError("图片块缺少有效的 mime_type")
-            if not isinstance(data, str) or not data:
-                raise ValueError("图片块缺少非空的 Base64 字符串 data")
+            mime_type = block["mime_type"]
+            data = block["data"]
             parts.append({
                 "type": "image_url",
                 "image_url": {"url": f"data:{mime_type};base64,{data}"},

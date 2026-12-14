@@ -50,7 +50,10 @@ class AutoCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("继续", str(summary.args))
         self.assertIn(SUMMARY, chat.args[0][0]["content"][0]["text"])
         self.assertEqual(chat.args[0][1:4], [text("user", "请待命"), answer("好的"), text("user", "继续")])
-        self.assertEqual([e["type"] for e in events], ["auto_compaction_start", "auto_compaction_end", "message_end"])
+        self.assertEqual([e["type"] for e in events], [
+            "agent_start", "auto_compaction_start", "auto_compaction_end", "turn_start", "message_start",
+            "message_update", "message_end", "turn_end", "agent_end",
+        ])
         restored = SessionStore.open_recent(self.root, cwd=self.root)
         self.assertEqual(len(restored.get_branch()), 7)
         self.assertEqual(AgentSession(model, {}, initial_store=restored).messages, session.messages)

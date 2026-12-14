@@ -6,9 +6,10 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
+from water_agent.agent.events import notify_observer
 from water_agent.agent.result import AgentResult
 from water_agent.agent_session import AgentSession
 from water_agent.app import create_session
@@ -18,7 +19,7 @@ from water_agent.extensions import ExtensionSource
 from water_agent.mcp import McpServer
 from water_agent.mcp_context import McpContext
 from water_agent.prompt_templates import PromptTemplate
-from water_agent.providers.model_registry import require_image_input
+from water_agent.providers.model_registry import ModelSpec, require_image_input
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.session_store import SessionStore, session_directory
 from water_agent.skills import Skill
@@ -36,6 +37,10 @@ class Agent:
         self._listeners: dict[object, EventHandler] = {}
         self._active: asyncio.Task | None = None
         self._closed = False
+
+    @property
+    def model_spec(self) -> ModelSpec | None:
+        return self._session.model_spec
 
     @property
     def session_file(self) -> Path | None:
@@ -73,7 +78,7 @@ class Agent:
 
     def _emit(self, event: dict) -> None:
         for handler in tuple(self._listeners.values()):
-            handler(deepcopy(event))
+            notify_observer(handler, deepcopy(event))
 
     async def _run(self, operation: Callable[[], Coroutine[Any, Any, T]]) -> T:
         self._check_open()
@@ -90,23 +95,13 @@ class Agent:
     ) -> AgentResult:
         """提交一次输入。模型拒绝或截断通过结果报告，预算和存储异常向上传递。"""
         async def submit() -> AgentResult:
-            if images:
+            if images and self.model_spec is None:
                 require_image_input(self._session.model_name or "", self._model_input)
-            self._emit({"type": "agent_start"})
-            try:
-                history = await self._session.prompt(
-                    text, images=deepcopy(images), on_event=self._emit if self._listeners else None,
-                    stream_text=stream,
-                )
-            except asyncio.CancelledError:
-                self._emit({"type": "agent_end", "ok": False, "stop_reason": "aborted", "text": ""})
-                raise
-            except Exception:
-                self._emit({"type": "agent_end", "ok": False, "stop_reason": "error", "text": ""})
-                raise
-            result = AgentResult.from_history(history)
-            self._emit(result.end_event())
-            return result
+            history = await self._session.prompt(
+                text, images=deepcopy(images), on_event=self._emit if self._listeners else None,
+                stream_text=stream,
+            )
+            return AgentResult.from_history(history)
 
         return await self._run(submit)
 
@@ -141,6 +136,7 @@ async def create_agent(
     base_url: str | None = None,
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
+    tool_execution: Literal["sequential", "parallel"] = "sequential",
     system_prompt: str | None = None,
     persist: bool = True,
     session_dir: str | Path | None = None,
@@ -148,6 +144,7 @@ async def create_agent(
     continue_recent: bool = False,
     context_budget: ContextBudget | None = None,
     model_inputs: dict[str, list[str]] | None = None,
+    models: dict[str, ModelSpec] | None = None,
     skills: dict[str, Skill] | None = None,
     prompt_templates: dict[str, PromptTemplate] | None = None,
     extensions: list[ExtensionSource] | None = None,
@@ -172,7 +169,12 @@ async def create_agent(
         initial = SessionStore.open_recent(directory, cwd=workspace)
 
     # 会话仅记录模型名。即使恢复了模型名，也要沿用调用方选定的服务地址。
-    settings = load_settings(workspace, {}, user_dir=user_dir) if not agnes and model_name is None else {}
+    settings = {}
+    if not agnes and (model_name is None or models is None):
+        configured = load_settings(workspace, {}, user_dir=user_dir)
+        # 显式传入别名也要查目录。未配置目录的旧调用仍由调用方指定服务。
+        if model_name is None or configured.get("models") is not None:
+            settings = configured
     if agnes:
         base_url = AGNES_CN_BASE_URL
     elif base_url is None:
@@ -182,6 +184,8 @@ async def create_agent(
         model_name = saved_model or (AGNES_TEST_MODEL if agnes else settings.get("model_name"))
     if model_inputs is None:
         model_inputs = settings.get("model_inputs")
+    if models is None:
+        models = settings.get("models")
     if not model_name or not model_name.strip():
         raise ValueError("请指定 model_name、使用 agnes=True 或配置用户默认模型")
 
@@ -196,8 +200,10 @@ async def create_agent(
     async with create_session(
         model_name, client_factory=client_factory, base_url=base_url, cwd=workspace,
         enabled_tools=enabled_tools or [], system_prompt=system_prompt,
+        tool_execution=tool_execution,
         store_factory=new_store if persist else None, initial_store=initial,
-        context_budget=context_budget, model_inputs=model_inputs, skills=skills, prompt_templates=prompt_templates,
+        context_budget=context_budget, model_inputs=model_inputs, models=models,
+        skills=skills, prompt_templates=prompt_templates,
         extensions=extensions, mcp_servers=mcp_servers,
     ) as session:
         agent = Agent(session, tuple((model_inputs or {}).get(model_name, ["text"])))

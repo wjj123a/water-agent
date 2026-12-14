@@ -71,7 +71,11 @@ class OverflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(SUMMARY, retry["messages"][0]["content"])
         self.assertEqual(retry["messages"][-1], {"role": "user", "content": "继续"})
         self.assertEqual(history[-1], answer("成功"))
-        self.assertEqual([e for e in events if e["type"] == "message_end"], [{"type": "message_end", "text": "成功"}])
+        self.assertEqual([e for e in events if e["type"] == "message_end"], [
+            {"type": "message_end", "turn": 1, "stop_reason": "stop", "text": "成功"},
+        ])
+        for kind in ("turn_start", "message_start", "message_update", "turn_end"):
+            self.assertEqual(sum(e["type"] == kind for e in events), 1)
         self.assertIn("context_overflow", [e["type"] for e in events])
         reopened = SessionStore.open(self.path)
         self.assertEqual(len(reopened.get_branch()), 7)

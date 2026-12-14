@@ -16,6 +16,7 @@ from water_agent.modes.rpc_mode import run_rpc_mode
 from water_agent.modes.streaming import write_stdout
 from water_agent.packages import PackageResources, discover_packages, package_specs
 from water_agent.prompt_templates import discover_prompt_templates
+from water_agent.providers.model_registry import parse_models
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
     build_system_prompt,
@@ -129,7 +130,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--model-input",
         choices=("text", "text,image"),
         metavar="INPUT",
-        help="本次模型的输入能力，可选 text 或 text,image，默认按 model_inputs 配置",
+        help="覆盖本次模型的输入能力，可选 text 或 text,image，默认按 model_inputs 或 models 配置",
     )
     service = parser.add_mutually_exclusive_group()
     service.add_argument("--base-url")
@@ -286,6 +287,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             "theme": args.theme,
         }
         settings = load_settings(cwd, cli, project_trusted=trusted, user_dir=user_dir)
+        models = parse_models(settings.get("models"))
         mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if args.mcp_config else None
         base, append = load_system_prompt_files(
             cwd, user_dir,
@@ -329,12 +331,13 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     model_name = settings.get("model_name")
     model_inputs = dict(settings.get("model_inputs") or {})
-    if model_name:
+    if model_name and models is None:
         # 恢复历史模型后，/model 仍应能切回本次启动的默认模型。
         model_inputs.setdefault(model_name, ["text"])
     if initial_store is not None and args.model is None and initial_store.model_name is not None:
         saved = initial_store.model_name
-        if saved not in model_inputs and not ("::" in saved and extensions):
+        known = saved in models if models is not None else saved in model_inputs or ("::" in saved and bool(extensions))
+        if not known:
             print(f"历史模型 {saved} 不在当前候选列表，请用 --model 显式指定模型", file=sys.stderr)
             return 1
         model_name = saved
@@ -356,6 +359,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     session_options = {
         "context_budget": context_budget,
+        "auto_compact": not args.no_auto_compact,
+        "models": models,
         "store_factory": None if args.no_session else new_store,
         "initial_store": initial_store,
         "client_factory": client_factory,
@@ -387,7 +392,9 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             return 0
 
         assert args.prompt is not None  # 单次模式已在参数解析后检查提示词
-        model_input = model_inputs.get(model_name, ["text"])
+        model_input = model_inputs.get(model_name)
+        if model_input is None and models is None:
+            model_input = ["text"]
         submit = partial(
             run_prompt,
             file_text + args.prompt,

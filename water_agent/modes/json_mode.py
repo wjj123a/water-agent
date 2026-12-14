@@ -49,9 +49,14 @@ async def run_json_task(
     submit: SubmitPrompt, *, emit: Callable[[dict], None], write_error: Callable[[str], None],
 ) -> dict:
     """JSON 和 RPC 共用的任务生命周期。会话头由单次 JSON 模式输出。"""
+    def forward(event: dict) -> None:
+        # 协议边界还要涵盖会话创建、关闭和自定义 submit。
+        if event["type"] not in ("agent_start", "agent_end"):
+            emit(event)
+
     emit({"type": "agent_start"})
     try:
-        history = await submit(on_event=emit)
+        history = await submit(on_event=forward)
     except asyncio.CancelledError:
         emit({"type": "agent_end", "ok": False, "stop_reason": "aborted", "text": ""})
         raise

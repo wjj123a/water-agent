@@ -73,14 +73,15 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
             remove = agent.subscribe(seen.append)
             result = await agent.prompt("开始")
             self.assertEqual(result.text, "你好")
-            self.assertEqual([e["type"] for e in seen],
-                             ["agent_start", "text_delta", "text_delta", "message_end", "agent_end"])
+            sequence = ["agent_start", "turn_start", "message_start", "text_delta", "message_update",
+                        "text_delta", "message_update", "message_end", "turn_end", "agent_end"]
+            self.assertEqual([e["type"] for e in seen], sequence)
             self.assertEqual(seen[-1]["text"], result.text)
             unsubscribe()
             remove()
             remove()
             await agent.prompt("再来")
-            self.assertEqual(len(seen), 5)
+            self.assertEqual(len(seen), len(sequence))
             self.assertNotIn("stream", self.create.await_args.kwargs)
 
     async def test_resume_path_recent_project_guard_and_lazy_save(self):

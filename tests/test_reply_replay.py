@@ -76,7 +76,10 @@ class ReplyReplayTests(unittest.IsolatedAsyncioTestCase):
                 agent.subscribe(events.append)
                 failed = await agent.prompt("提问")
                 self.assertEqual((failed.text, failed.error), ("半句话", "offline"))
-                self.assertEqual([e["type"] for e in events], ["agent_start", "text_delta", "message_end", "agent_end"])
+                self.assertEqual([e["type"] for e in events], [
+                    "agent_start", "turn_start", "message_start", "text_delta", "message_update",
+                    "message_end", "turn_end", "agent_end",
+                ])
                 self.assertFalse(events[-1]["ok"])
                 self.assertEqual(agent.messages, [text("user", "提问")])
                 await agent.prompt("再试", stream=False)

@@ -73,11 +73,12 @@ class RpcTests(unittest.IsolatedAsyncioTestCase):
         await self.wait("agent_settled")
         self.send("prompt", "2", message="第二问")
         await self.finish()
-        self.assertEqual([r["type"] for r in self.rows],
-                         ["response", "agent_start", "text_delta", "message_end", "agent_end", "agent_settled"] * 2)
+        sequence = ["response", "agent_start", "turn_start", "message_start", "text_delta", "message_update",
+                    "message_end", "turn_end", "agent_end", "agent_settled"]
+        self.assertEqual([r["type"] for r in self.rows], sequence * 2)
         self.assertEqual(self.rows[0], {"type": "response", "command": "prompt", "id": "1",
                                         "success": True, "data": {"disposition": "started"}})
-        self.assertEqual(self.rows[6]["id"], "2")
+        self.assertEqual(self.rows[len(sequence)]["id"], "2")
         self.assertEqual(self.rows[-2]["text"], "好\n")
         self.assertEqual([m["role"] for m in seen[1]], ["user", "assistant", "user"])
         self.assertFalse(self.errors)

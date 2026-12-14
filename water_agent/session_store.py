@@ -12,7 +12,9 @@ from pathlib import Path
 from typing import BinaryIO, Self
 from uuid import uuid4
 
-from water_agent.agent.messages import check_tool_pairs, interrupted_tool_result, iter_replay, pending_tool_calls
+from water_agent.agent.messages import (
+    check_tool_pairs, interrupted_tool_result, iter_replay, pending_tool_calls, validate_message,
+)
 
 
 def session_directory(cwd: Path, user_dir: Path, override: str | Path | None) -> Path:
@@ -37,30 +39,6 @@ def _validate_model_name(name: object) -> str:
     if not isinstance(name, str) or not name.strip() or not name.isprintable():
         raise ValueError("模型名必须为非空的可打印文本")
     return name.strip()
-
-
-def _check_message(message: object) -> None:
-    if not isinstance(message, dict) or message.get("role") not in ("user", "assistant", "tool_result"):
-        raise ValueError("只能保存用户、助手或工具结果消息")
-    blocks = message.get("content")
-    if not isinstance(blocks, list) or not all(
-        isinstance(block, dict) and isinstance(block.get("type"), str) for block in blocks
-    ):
-        raise ValueError("content 应为内容块列表")
-    for block in blocks:
-        if block["type"] == "text" and not isinstance(block.get("text"), str):
-            raise ValueError("文本块缺少有效的 text 字段")
-        if block["type"] == "tool_call" and (
-            message["role"] != "assistant"
-            or not isinstance(block.get("name"), str)
-            or not block["name"]
-            or "arguments" not in block
-        ):
-            raise ValueError("工具调用的角色、名称或参数无效")
-        if block["type"] == "image" and not all(
-            isinstance(block.get(key), str) and block[key] for key in ("mime_type", "data")
-        ):
-            raise ValueError("图片块缺少有效的 mime_type 或 data 字段")
 
 
 def _decode_record(raw: bytes) -> dict:
@@ -156,7 +134,7 @@ def _read_preview(file: BinaryIO) -> str | None:
             if row.get("type") != "message" or "message" not in row:
                 return "（无法预览）"
             message = row["message"]
-            _check_message(message)
+            validate_message(message, allow_system=False)
         except ValueError:
             return "（无法预览）"
         has_message = True
@@ -263,7 +241,7 @@ class SessionStore:
                     if row["type"] == "compaction":
                         store._check_compaction(row)
                     else:
-                        _check_message(row.get("message"))
+                        validate_message(row.get("message"), allow_system=False)
                     store._index_entry(row)
                 except ValueError as error:
                     raise ValueError(f"{store._path} 第 {number} 行损坏，{error}") from error
@@ -460,7 +438,7 @@ class SessionStore:
         self._leaf_id = row["id"]
 
     def append_message(self, message: dict) -> str:
-        _check_message(message)
+        validate_message(message, allow_system=False)
         row = {**_record("message"), "parent_id": self._leaf_id, "message": deepcopy(message)}
         self._write_row(row)
         self._index_entry(row)

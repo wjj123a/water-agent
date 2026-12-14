@@ -18,6 +18,11 @@ class ToolStatusPrinter:
     def __call__(self, event: dict) -> None:
         if event["type"] == "tool_execution_start":
             status = "执行中"
+        elif event["type"] == "tool_execution_update":
+            text = "".join(block["text"] for block in event["partial_result"])
+            line = f"[进度] {event['tool_name']} ({event['tool_call_id']}) {text}"
+            self.write_line("".join(c if c.isprintable() else " " for c in line))
+            return
         elif event["type"] == "tool_execution_end":
             if event.get("cancelled"):
                 status = "已取消"

@@ -542,10 +542,12 @@ class StreamingEventTests(unittest.IsolatedAsyncioTestCase):
         client, _ = make_client(cancelled())
         with self.assertRaises(asyncio.CancelledError):
             await run_agent([], OpenAIChatModel(client, "demo"), {}, on_event=events.append)
-        self.assertEqual(events, [
-            {"type": "text_delta", "delta": "部分内容"},
-            {"type": "message_end"},
+        self.assertEqual([e["type"] for e in events], [
+            "agent_start", "turn_start", "message_start", "text_delta", "message_update",
+            "message_end", "turn_end", "agent_end",
         ])
+        self.assertEqual(events[3]["delta"], "部分内容")
+        self.assertEqual([e["stop_reason"] for e in events[-3:]], ["aborted"] * 3)
 
     async def test_output_callback_failure_is_not_a_model_error(self):
         def write(delta):
@@ -571,12 +573,10 @@ class StreamingEventTests(unittest.IsolatedAsyncioTestCase):
         history = await run_agent([], model, {}, on_event=events.append)
 
         self.assertTrue(create.await_args.kwargs["stream"])
-        self.assertEqual(snapshots, [[{"type": "text_delta", "delta": "你"}]])
-        self.assertEqual(events, [
-            {"type": "text_delta", "delta": "你"},
-            {"type": "text_delta", "delta": "好"},
-            {"type": "message_end"},
-        ])
+        self.assertEqual(snapshots, [events[:5]])
+        self.assertEqual(snapshots[0][-1], {"type": "message_update", "turn": 1, "characters": 1})
+        self.assertEqual([e["delta"] for e in events if e["type"] == "text_delta"], ["你", "好"])
+        self.assertEqual([e["type"] for e in events[-3:]], ["message_end", "turn_end", "agent_end"])
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["content"], [{"type": "text", "text": "你好"}])
         self.assertEqual(history[0]["usage"]["total_tokens"], 5)

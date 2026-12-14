@@ -147,6 +147,9 @@ class ExtensionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(agent.messages, [])
             self.assertIsNone(agent.session_file)
         self.assertEqual([e["delta"] for e in events if e["type"] == "text_delta"], ["收到 张 三"])
+        self.assertEqual([e["type"] for e in events], [
+            "agent_start", "message_start", "text_delta", "message_update", "message_end", "agent_end",
+        ])
         self.create.assert_not_awaited()
 
     async def test_custom_provider_no_openai_credentials_and_close(self):

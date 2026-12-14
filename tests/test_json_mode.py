@@ -110,7 +110,10 @@ class JsonCliTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertTrue(requests[0]["stream"])
         self.assertEqual(requests[0]["messages"][-1]["content"], "测试\n")
-        self.assertEqual([r["type"] for r in rows[2:]], ["text_delta", "text_delta", "message_end", "agent_end"])
+        self.assertEqual([r["type"] for r in rows[2:]], [
+            "turn_start", "message_start", "text_delta", "message_update", "text_delta", "message_update",
+            "message_end", "turn_end", "agent_end",
+        ])
         self.assertEqual(rows[-1]["text"], "你好\n世界")
         self.assertEqual(rows[-1]["usage"]["total_tokens"], 12)
         self.assertFalse(list(self.cwd.rglob("*.jsonl")))
@@ -125,10 +128,13 @@ class JsonCliTests(unittest.TestCase):
         self.assertNotIn("stream", requests[0])
         self.assertEqual(requests[1]["messages"][-1]["content"], "private tool result")
         self.assertNotIn("private tool result", str(rows))
-        self.assertEqual([r["type"] for r in rows[2:-1]],
-                         ["message_end", "tool_execution_start", "tool_execution_end", "message_end"])
-        self.assertEqual(rows[3]["tool_call_id"], "r")
-        self.assertEqual(rows[4]["is_error"], False)
+        self.assertEqual([r["type"] for r in rows[2:-1]], [
+            "turn_start", "message_start", "message_update", "message_end", "tool_execution_start",
+            "tool_execution_end", "turn_end", "turn_start", "message_start", "message_update", "message_end", "turn_end",
+        ])
+        start, end = [r for r in rows if r["type"].startswith("tool_execution_")]
+        self.assertEqual(start["tool_call_id"], "r")
+        self.assertFalse(end["is_error"])
         self.assertEqual(rows[-1]["text"], "完成")
         path, = self.logs.glob("*.jsonl")
         self.assertEqual(rows[0], json.loads(path.read_bytes().splitlines()[0]))

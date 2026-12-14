@@ -1,9 +1,10 @@
-import asyncio
 import re
 from bisect import bisect_left
 from pathlib import Path
 from shutil import copymode
 from tempfile import TemporaryDirectory
+
+from water_agent.tools.file_mutation import mutate_file
 
 EDIT_TOOL_DEFINITION = {
     "name": "edit",
@@ -68,7 +69,7 @@ def _apply_edits(original: str, edits: list[dict[str, str]]) -> str:
         replacements.append((original_start, original_end, replacement))
 
     replacements.sort()
-    parts = []
+    parts: list[str] = []
     last_end = 0
     for start, end, replacement in replacements:
         if start < last_end:
@@ -95,7 +96,7 @@ def create_edit_tool(cwd: str | Path):
     workspace = Path(cwd)
 
     async def edit(path: str, edits: list[dict[str, str]]) -> list[dict[str, str]]:
-        await asyncio.to_thread(_edit_file, workspace / path, edits)
+        await mutate_file(workspace / path, lambda target: _edit_file(target, edits))
         return [{"type": "text", "text": f"Successfully replaced {len(edits)} block(s) in {path}."}]
 
     return edit

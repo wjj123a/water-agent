@@ -4,10 +4,12 @@ import asyncio
 import math
 import os
 import signal
+import sys
 from contextlib import suppress
 from pathlib import Path
 
 from water_agent.tools.output_accumulator import OutputAccumulator, OutputResult
+from water_agent.tools.progress import report_tool_progress
 
 if os.name == "nt":
     from water_agent.tools.windows_job import CREATE_SUSPENDED, WindowsJob, resume_shell
@@ -45,7 +47,7 @@ async def _kill_windows_tree(process: asyncio.subprocess.Process) -> None:
 
 
 async def _kill_process_tree(process: asyncio.subprocess.Process, job: WindowsJob | None) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         if job is not None:
             with suppress(OSError):
                 job.terminate()
@@ -57,11 +59,23 @@ async def _kill_process_tree(process: asyncio.subprocess.Process, job: WindowsJo
             os.killpg(process.pid, signal.SIGKILL)
 
 
-async def _read_stream(stream: asyncio.StreamReader) -> OutputResult:
+async def _read_stream(stream: asyncio.StreamReader, channel: str = "stdout") -> OutputResult:
     acc = OutputAccumulator()
+    loop = asyncio.get_running_loop()
+    received = reported = 0
+    next_update = 0.0
     try:
         while chunk := await stream.read(8192):
             await asyncio.to_thread(acc.append, chunk)
+            received += len(chunk)
+            # 首块立即通知，连续输出时限制刷新频率。正文只保留在最终回执中。
+            now = loop.time()
+            if not reported or now >= next_update:
+                report_tool_progress(f"{channel} 已接收 {received} 字节")
+                reported = received
+                next_update = now + 0.25
+        if received != reported:
+            report_tool_progress(f"{channel} 已接收 {received} 字节")
     finally:
         result = await asyncio.to_thread(acc.finish)
     return result
@@ -83,7 +97,7 @@ async def _collect_output(
     input_data: bytes | None = None,
 ) -> tuple[OutputResult, OutputResult]:
     assert process.stdout is not None and process.stderr is not None
-    readers = (_read_stream(process.stdout), _read_stream(process.stderr))
+    readers = (_read_stream(process.stdout, "stdout"), _read_stream(process.stderr, "stderr"))
     if input_data is None:
         stdout, stderr = await asyncio.gather(*readers)
     else:

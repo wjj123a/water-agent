@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from water_agent.packages import package_specs
-from water_agent.providers.model_registry import normalize_model_input
+from water_agent.providers.model_registry import normalize_model_input, parse_models
 
 
 def merge_settings(
@@ -52,6 +52,11 @@ def load_settings_file(path: Path) -> dict:
         or not all(isinstance(name, str) for name in tools)
     ):
         raise ValueError(f"{path} 中的 enabled_tools 必须是字符串列表")
+
+    try:
+        parse_models(settings.get("models"))
+    except ValueError as error:
+        raise ValueError(f"{path} 中的 {error}") from error
 
     model_inputs = settings.get("model_inputs")
     if model_inputs is not None:

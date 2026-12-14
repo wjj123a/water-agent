@@ -5,6 +5,7 @@ import stat
 import sys
 from collections.abc import Awaitable, Callable
 
+from water_agent.agent.result import AgentResult
 from water_agent.agent_session import AgentSession
 from water_agent.mcp_context import is_mcp_command
 from water_agent.modes.events import EventDispatcher
@@ -95,6 +96,7 @@ async def run_interactive(
 
     handlers: dict[str, Callable[[dict], None]] = {
         "tool_execution_start": print_tool,
+        "tool_execution_update": print_tool,
         "tool_execution_end": print_tool,
         "message_end": print_answer,
         "context_overflow": print_compaction,
@@ -123,10 +125,9 @@ async def run_interactive(
             notify(f"错误：{error}", "error")
             return
 
-        reply = history[-1]
-        if reply.get("stop_reason") in ("error", "aborted"):
-            reason = reply.get("error_message") or "模型请求失败或中止"
-            notify(f"错误：{reason}", "error")
+        result = AgentResult.from_history(history)
+        if result.error is not None:
+            notify(f"错误：{result.error}", "error")
 
     # 压缩期间没有运行中的 Agent 消费引导消息，先单独收集待发输入。
     compaction_queue: list[tuple[str, bool]] | None = None
