@@ -69,7 +69,9 @@ async def _open(stack: AsyncExitStack, server: McpServer, cwd: Path) -> Connecti
 
         assert server.command is not None
         params = StdioServerParameters(
-            command=sys.executable if server.command == "python" else server.command,
+            # 冻结程序的 sys.executable 是桌面应用，Python MCP 需使用用户安装的解释器。
+            command=sys.executable if server.command == "python" and not getattr(sys, "frozen", False)
+            else server.command,
             args=list(server.args), cwd=cwd,
         )
         read, write = await stack.enter_async_context(stdio_client(params, errlog=sys.__stderr__ or sys.stderr))

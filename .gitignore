@@ -1,5 +1,11 @@
 .idea
 docs
 __pycache__/
+/.water_agent/
+/.venv/
+/build/
+/dist/
+/.env
+/.env.*
 
 

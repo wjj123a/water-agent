@@ -30,6 +30,10 @@ build-backend = "uv_build"
 module-root = ""
 
 [dependency-groups]
+bundle = [
+    "pyinstaller>=6.15,<7",
+    "resvg-py>=0.2,<1",
+]
 dev = [
     "types-jsonschema>=4.26.0.20261006",
     "types-pygments>=2.21.0.20261122",

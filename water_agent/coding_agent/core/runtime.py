@@ -33,7 +33,8 @@ class SessionOwner:
     async def open(self, resources: Resources, previous: AgentSession | None = None) -> AgentSession:
         ready = asyncio.get_running_loop().create_future()
         options = dict(resources.options, model_inputs=resources.inputs)
-        options.setdefault("allow_login", sys.stdin.isatty() and sys.stdout.isatty())
+        if "allow_login" not in options:
+            options["allow_login"] = all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout))
         name = resources.model_name
         if previous:
             name = previous.model_name or name
