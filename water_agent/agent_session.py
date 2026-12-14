@@ -7,6 +7,7 @@ from water_agent.compaction import (
     ContextBudget, ContextBudgetExceeded, estimate_context_tokens, generate_summary, prepare_compaction,
 )
 from water_agent.session_store import SessionContext, SessionStore, build_session_context
+from water_agent.skills import Skill, expand_skill_command, format_skills_for_prompt
 
 
 class AgentSession:
@@ -22,6 +23,7 @@ class AgentSession:
         store_factory: Callable[[], SessionStore] | None = None,
         initial_store: SessionStore | None = None,
         context_budget: ContextBudget | None = None,
+        skills: dict[str, Skill] | None = None,
     ):
         self.model = model
         self.model_name = model_name
@@ -29,7 +31,9 @@ class AgentSession:
         self.tools = tools
         self.tool_definitions = tool_definitions
         self.context_budget = context_budget
-        self._system_prompt = system_prompt
+        self.skills = dict(skills or {})
+        catalog = format_skills_for_prompt(self.skills) if "read" in tools else ""
+        self._system_prompt = "\n\n".join(part for part in (system_prompt, catalog) if part)
         self._store_factory = store_factory
         self._store: SessionStore | None = None
         self._running = False
@@ -41,8 +45,8 @@ class AgentSession:
             self.messages.extend(build_session_context(initial_store.get_branch()).to_messages())
             self._saved_count = len(self.messages)
 
-    @staticmethod
-    def _user_message(text: str, images: list[dict[str, str]] | None = None) -> dict:
+    def _user_message(self, text: str, images: list[dict[str, str]] | None = None) -> dict:
+        text = expand_skill_command(text, self.skills)
         content = [{"type": "text", "text": text}]
         if images:
             content.extend(images)

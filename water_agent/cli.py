@@ -21,6 +21,7 @@ from water_agent.resources import (
     process_file_arguments,
 )
 from water_agent.session_store import SessionInfo, SessionStore, session_directory
+from water_agent.skills import discover_skills, expand_skill_command
 
 
 def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
@@ -85,6 +86,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
              "/model 查看或切换模型，/tree 查看并切换分支，/fork 复制所选节点之前的历史，"
              "/compact [--keep N] [摘要重点] 手动压缩，默认保留约 20000 个 token，"
+             "/skills 查看技能，/skill:名称 [请求] 加载技能，"
              "/new 重置，/exit 退出",
     )
     parser.add_argument(
@@ -147,14 +149,15 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--no-context-files", "-nc", action="store_true",
         help="跳过 AGENTS.md、CLAUDE.md 等目录说明，保留基础和追加提示词",
     )
+    parser.add_argument("--no-skills", action="store_true", help="本次不发现用户和项目技能")
     trust = parser.add_mutually_exclusive_group()
     trust.add_argument(
         "--approve", dest="trust_override", action="store_const", const=True,
-        help="仅本次允许加载项目配置和项目系统提示词",
+        help="仅本次允许加载项目配置、项目系统提示词和项目技能",
     )
     trust.add_argument(
         "--no-approve", dest="trust_override", action="store_const", const=False,
-        help="仅本次跳过项目配置和项目系统提示词的自动加载",
+        help="仅本次跳过项目配置、项目系统提示词和项目技能的自动加载",
     )
     parser.add_argument("attachments", nargs="*", metavar="@FILE")
     group = parser.add_mutually_exclusive_group()
@@ -255,6 +258,12 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         )
         context_files = [] if args.no_context_files else load_project_context_files(cwd, user_dir)
         system_prompt = build_system_prompt(base, append, context_files)
+        skills = {} if args.no_skills else discover_skills(
+            cwd, user_dir=user_dir, project_trusted=trusted, warn=lambda message: print(message, file=sys.stderr),
+        )
+        # 文本附件会在提问前插入文件块，先展开原始提示词中的技能命令。
+        if file_text and args.prompt:
+            args.prompt = expand_skill_command(args.prompt, skills)
 
     except (ValueError, OSError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
@@ -296,6 +305,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "cwd": cwd,
         "enabled_tools": settings.get("enabled_tools"),
         "system_prompt": system_prompt,
+        "skills": skills,
     }
 
     stream = (args.interactive or args.mode in ("json", "rpc")) if args.stream is None else args.stream

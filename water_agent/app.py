@@ -12,6 +12,7 @@ from water_agent.providers.model_registry import (
 from water_agent.providers.openai_chat import OpenAIChatModel
 from water_agent.providers.openai_client import create_openai_client
 from water_agent.session_store import SessionStore
+from water_agent.skills import Skill
 from water_agent.tools.registry import create_workspace_tools
 
 
@@ -28,6 +29,7 @@ async def create_session(
     initial_store: SessionStore | None = None,
     model_inputs: dict[str, list[str]] | None = None,
     context_budget: ContextBudget | None = None,
+    skills: dict[str, Skill] | None = None,
 ) -> AsyncIterator[AgentSession]:
 
     client = create_openai_client(
@@ -66,6 +68,7 @@ async def create_session(
             initial_store=initial_store,
             context_budget=context_budget,
             tool_definitions=tool_definitions,
+            skills=skills,
         )
 
         if session.requires_images:
@@ -92,6 +95,7 @@ async def run_prompt(
     on_event: Callable[[dict], None] | None = None,
     stream_text: bool = True,
     context_budget: ContextBudget | None = None,
+    skills: dict[str, Skill] | None = None,
 ) -> list[dict]:
 
     model_inputs = None
@@ -113,6 +117,7 @@ async def run_prompt(
         initial_store=initial_store,
         model_inputs=model_inputs,
         context_budget=context_budget,
+        skills=skills,
     ) as session:
 
         # JSON 的非流式模式仍需要工具和压缩事件，单独关闭文本增量。

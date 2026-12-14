@@ -151,11 +151,15 @@ async def run_rpc_mode(
                 elif kind == "prompt" and behavior is None:
                     respond(cmd, error="任务正在运行，请指定 streamingBehavior 或先发送 abort")
                 else:
-                    if kind == "follow_up" or (kind == "prompt" and behavior == "followUp"):
-                        session.follow_up(message)
+                    try:
+                        if kind == "follow_up" or (kind == "prompt" and behavior == "followUp"):
+                            session.follow_up(message)
+                        else:
+                            session.steer(message)
+                    except (ValueError, OSError) as error:
+                        respond(cmd, error=str(error))
                     else:
-                        session.steer(message)
-                    respond(cmd, data={"disposition": "queued"})
+                        respond(cmd, data={"disposition": "queued"})
             else:
                 respond(cmd, error="未知命令或缺少 type")
 

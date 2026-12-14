@@ -9,6 +9,7 @@ from water_agent.agent_session import AgentSession
 from water_agent.modes.events import EventDispatcher
 from water_agent.modes.streaming import TextStreamPrinter, ToolStatusPrinter, write_stdout_line
 from water_agent.modes.tree import build_tree_rows
+from water_agent.skills import expand_skill_command
 
 
 Reader = Callable[[str], str | Awaitable[str]]
@@ -186,6 +187,13 @@ async def run_interactive(
                 continue
             if not command:
                 continue
+            if command == "/skills":
+                if not session.skills:
+                    notify("当前没有可用技能。")
+                for skill in session.skills.values():
+                    manual = "（手动）" if skill.disable_model_invocation or "read" not in session.tools else ""
+                    notify(f"/skill:{skill.name} {manual}{skill.description}")
+                continue
             if command == "/cancel":
                 if running is None:
                     notify("当前没有正在执行的任务。")
@@ -239,6 +247,14 @@ async def run_interactive(
                     notify(f"用法：{parts[0]} 消息内容")
                     continue
                 text = parts[1]
+
+            # 在入队前展开，避免无效技能中断已有任务或延后到下一轮才报错。
+            if text.startswith("/skill:"):
+                try:
+                    text = expand_skill_command(text, session.skills)
+                except (ValueError, OSError) as error:
+                    notify(f"技能加载失败：{error}")
+                    continue
 
             if running is None:
                 running = asyncio.create_task(submit(text))

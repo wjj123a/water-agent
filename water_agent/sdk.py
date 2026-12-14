@@ -17,6 +17,7 @@ from water_agent.config import load_settings
 from water_agent.providers.model_registry import require_image_input
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.session_store import SessionStore, session_directory
+from water_agent.skills import Skill
 
 T = TypeVar("T")
 EventHandler = Callable[[dict], None]
@@ -135,6 +136,7 @@ async def create_agent(
     continue_recent: bool = False,
     context_budget: ContextBudget | None = None,
     model_inputs: dict[str, list[str]] | None = None,
+    skills: dict[str, Skill] | None = None,
     client_factory: Callable[..., Any] | None = None,
 ) -> AsyncIterator[Agent]:
     """创建可复用的异步 Agent。默认保存会话，工作区工具需要显式列出。"""
@@ -180,7 +182,7 @@ async def create_agent(
         model_name, client_factory=client_factory, base_url=base_url, cwd=workspace,
         enabled_tools=enabled_tools or [], system_prompt=system_prompt,
         store_factory=new_store if persist else None, initial_store=initial,
-        context_budget=context_budget, model_inputs=model_inputs,
+        context_budget=context_budget, model_inputs=model_inputs, skills=skills,
     ) as session:
         agent = Agent(session, tuple((model_inputs or {}).get(model_name, ["text"])))
         try:
