@@ -1,19 +1,20 @@
 import argparse
 import asyncio
+import os
 import sys
 from functools import partial
 from pathlib import Path
 
 from water_agent.app import create_session, run_prompt
 from water_agent.compaction import ContextBudget
-from water_agent.config import load_trust_file, resolve_project_trust
+from water_agent.config import merge_settings
 from water_agent.mcp import load_mcp_config
 from water_agent.modes.interactive import run_interactive
 from water_agent.modes.json_mode import run_json_mode
 from water_agent.modes.print_mode import run_print_mode
 from water_agent.modes.rpc_mode import run_rpc_mode
 from water_agent.modes.streaming import write_stdout
-from water_agent.packages import PackageResources, discover_packages, package_specs
+from water_agent.packages import discover_packages, package_specs
 from water_agent.prompt_templates import discover_prompt_templates
 from water_agent.startup import SessionFiles, load_startup
 from water_agent.providers.openai_client import AGNES_TEST_MODEL
@@ -26,7 +27,8 @@ from water_agent.resources import (
 )
 from water_agent.session_store import SessionInfo, SessionStore
 from water_agent.skills import discover_skills
-from water_agent.themes import Theme, discover_themes, terminal_colors_enabled
+from water_agent.themes import discover_themes, terminal_colors_enabled
+from water_agent.tui.settings import LiveSettings, Resources, choose_trust
 
 
 def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
@@ -59,30 +61,35 @@ def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
         print(f"请输入 1 到 {len(sessions)} 之间的编号。", file=sys.stderr)
 
 
-async def start_interactive(
-    model_name: str, *, stream: bool = True, packages: PackageResources | None = None,
-    themes: dict[str, Theme] | None = None, theme_name: str = "system", **session_options,
-) -> None:
-    write_chunk = write_stdout if stream else None
-    tty = sys.stdin.isatty() and sys.stdout.isatty()
-    async with create_session(model_name, allow_login=tty, **session_options) as session:
+async def start_interactive(live: LiveSettings, *, stream: bool, directory: Path | None, tui: bool) -> None:
+    tty = sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    async with live:
         color = terminal_colors_enabled(tty)
-        interact = partial(run_interactive, session, write_chunk=write_chunk, packages=packages,
-                           themes=themes, theme_name=theme_name, color=color)
-        if tty:
-            from prompt_toolkit import PromptSession
-            from prompt_toolkit.formatted_text import ANSI
-            from prompt_toolkit.patch_stdout import patch_stdout
-
-            terminal = PromptSession[str]()
-
-            async def read_line(prompt: str) -> str:
-                return await terminal.prompt_async(ANSI(prompt) if color else prompt)
-
-            with patch_stdout(raw=color):
-                await interact(read_line=read_line)
-        else:
+        resources = live.resources
+        interact = partial(run_interactive, live.session, write_chunk=write_stdout if stream else None,
+                           packages=resources.packages, themes=resources.themes, theme_name=resources.theme,
+                           color=color, live=live, directory=directory)
+        if not tty:
             await interact()
+            return
+
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.formatted_text import ANSI
+        from prompt_toolkit.patch_stdout import patch_stdout
+
+        with patch_stdout(raw=color):
+            if tui:
+                from water_agent.tui import TerminalUI
+
+                ui = TerminalUI(live.session, color=color)
+                await interact(read_line=ui.read_line, ui=ui)
+            else:
+                terminal = PromptSession[str]()
+
+                async def read_line(prompt: str) -> str:
+                    return await terminal.prompt_async(ANSI(prompt) if color else prompt)
+
+                await interact(read_line=read_line)
 
 
 async def start_rpc(model_name: str, *, session_id: str, stream: bool, **session_options) -> int:
@@ -97,6 +104,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--print", "-p", dest="print_mode", action="store_true",
         help="运行一条任务，打印回答后退出。未提供提示词时可从标准输入读取。",
     )
+    parser.add_argument("--no-tui", action="store_true", help="交互时使用普通行编辑器，关闭富文本界面")
     parser.add_argument("--mode", choices=("text", "json", "rpc"), help="默认 text，json 输出事件，rpc 持续收发 JSONL 命令和事件")
     parser.add_argument(
         "--interactive", action="store_true",
@@ -285,8 +293,9 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             if selected is None:
                 return 0
         initial_store = files.restore(selected, args.continue_recent)
-        decisions = load_trust_file(user_dir / "trust.json")
-        trusted = resolve_project_trust(cwd, decisions, override=args.trust_override)
+        interactive_tty = (args.interactive and sys.stdin.isatty() and sys.stdout.isatty()
+                           and os.environ.get("TERM") != "dumb")
+        trusted = choose_trust(cwd, user_dir, args.trust_override, interactive_tty)
         cli = {
             "model_options": {k: getattr(args, k) for k in (
                 "temperature", "top_p", "max_output_tokens", "thinking", "thinking_budget"
@@ -296,94 +305,102 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             "enabled_tools": args.enabled_tools,
             "theme": args.theme,
         }
-        startup = load_startup(cwd, user_dir, model=args.model, agnes=args.agnes, base_url=args.base_url,
-                               overrides=cli, project_trusted=trusted)
-        settings, models, model_inputs = startup.settings, startup.models, startup.inputs
-        mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if args.mcp_config else None
-        base, append = load_system_prompt_files(
-            cwd, user_dir,
-            project_trusted=trusted,
-            system_prompt=args.system_prompt,
-            append_system_prompt=args.append_system_prompt,
-        )
-        context_files = [] if args.no_context_files else load_project_context_files(cwd, user_dir)
-        system_prompt = build_system_prompt(base, append, context_files)
+        if client_factory is None:
+            from openai import AsyncOpenAI
 
-        def warn(message: str) -> None:
-            print(message, file=sys.stderr)
+            client_factory = AsyncOpenAI
 
-        specs = settings.get("packages", []) + package_specs(args.package or [], cwd)
-        packages = discover_packages([] if args.no_packages else specs, warn)
-        extensions = [*packages.extensions, *(args.extension or [])]
-        model_name = startup.select(initial_store, bool(extensions))
-        themes = {}
-        theme_name = settings.get("theme", "system")
-        if args.interactive:
-            theme_dirs = [user_dir / "themes"]
-            if trusted:
-                theme_dirs.append(cwd / ".water_agent" / "themes")
-            themes = discover_themes(theme_dirs + packages.themes, warn)
-            if theme_name not in themes:
-                warn(f"未知主题 {theme_name}，使用 system")
-                theme_name = "system"
-        skills = {} if args.no_skills else discover_skills(
-            cwd, user_dir=user_dir, project_trusted=trusted, paths=packages.skills, warn=warn,
-        )
-        prompt_templates = {} if args.no_prompt_templates else discover_prompt_templates(
-            cwd, user_dir=user_dir, project_trusted=trusted,
-            paths=[*(args.prompt_template or []), *packages.prompts], warn=warn,
-        )
+        def prepare(trusted: bool, overrides: dict) -> Resources:
+            startup = load_startup(cwd, user_dir, model=args.model, agnes=args.agnes, base_url=args.base_url,
+                                   overrides=merge_settings(cli, {}, overrides), project_trusted=trusted)
+            settings, models, model_inputs = startup.settings, startup.models, startup.inputs
+            mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if args.mcp_config else None
+            base, append = load_system_prompt_files(
+                cwd, user_dir,
+                project_trusted=trusted,
+                system_prompt=args.system_prompt,
+                append_system_prompt=args.append_system_prompt,
+            )
+            context_files = [] if args.no_context_files else load_project_context_files(cwd, user_dir)
+            system_prompt = build_system_prompt(base, append, context_files)
+
+            warnings: list[str] = []
+            warn = warnings.append
+
+            specs = settings.get("packages", []) + package_specs(args.package or [], cwd)
+            packages = discover_packages([] if args.no_packages else specs, warn)
+            extensions = [*packages.extensions, *(args.extension or [])]
+            model_name = startup.select(initial_store, bool(extensions))
+            themes = {}
+            theme_name = settings.get("theme", "system")
+            if args.interactive:
+                theme_dirs = [user_dir / "themes"]
+                if trusted:
+                    theme_dirs.append(cwd / ".water_agent" / "themes")
+                themes = discover_themes(theme_dirs + packages.themes, warn)
+                if theme_name not in themes:
+                    warn(f"未知主题 {theme_name}，使用 system")
+
+            skills = {} if args.no_skills else discover_skills(
+                cwd, user_dir=user_dir, project_trusted=trusted, paths=packages.skills, warn=warn,
+            )
+            prompt_templates = {} if args.no_prompt_templates else discover_prompt_templates(
+                cwd, user_dir=user_dir, project_trusted=trusted,
+                paths=[*(args.prompt_template or []), *packages.prompts], warn=warn,
+            )
+            options = {
+                "retry": settings.get("retry"),
+                "model_options": settings.get("model_options"),
+                "context_budget": context_budget,
+                "auto_compact": not args.no_auto_compact,
+                "models": models,
+                "store_factory": None if args.no_session else files,
+                "initial_store": initial_store,
+                "client_factory": client_factory,
+                "base_url": settings.get("base_url"),
+                "cwd": cwd,
+                "enabled_tools": settings.get("enabled_tools"),
+                "system_prompt": system_prompt,
+                "skills": skills,
+                "prompt_templates": prompt_templates,
+                "extensions": extensions or None,
+                "mcp_servers": mcp_servers,
+            }
+
+            if args.model_input is not None:
+                model_inputs[model_name] = args.model_input.split(",")
+            return Resources(model_name, model_inputs, options, packages, themes, theme_name, warnings)
+
+        resources = prepare(trusted, {})
+        for warning in resources.warnings:
+            print(warning, file=sys.stderr)
+        if resources.theme not in resources.themes:
+            resources.theme = "system"
+        model_name, model_inputs, session_options = resources.model_name, resources.inputs, resources.options
+        models = session_options["models"]
         # 文本附件会在提问前插入文件块，先展开原始提示词中的命令。
         if file_text and args.prompt:
-            args.prompt = expand_user_input(args.prompt, skills, prompt_templates)
+            args.prompt = expand_user_input(args.prompt, session_options["skills"], session_options["prompt_templates"])
 
     except (ValueError, OSError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
         return 1
 
-    if client_factory is None:
-        from openai import AsyncOpenAI
-
-        client_factory = AsyncOpenAI
-
     session_header = None
     if args.mode in ("json", "rpc"):
         session_header = initial_store.header if initial_store is not None else files.header
 
-    session_options = {
-        "retry": settings.get("retry"),
-        "model_options": settings.get("model_options"),
-        "context_budget": context_budget,
-        "auto_compact": not args.no_auto_compact,
-        "models": models,
-        "store_factory": None if args.no_session else files,
-        "initial_store": initial_store,
-        "client_factory": client_factory,
-        "base_url": settings.get("base_url"),
-        "cwd": cwd,
-        "enabled_tools": settings.get("enabled_tools"),
-        "system_prompt": system_prompt,
-        "skills": skills,
-        "prompt_templates": prompt_templates,
-        "extensions": extensions or None,
-        "mcp_servers": mcp_servers,
-    }
-
     stream = (args.interactive or args.mode in ("json", "rpc")) if args.stream is None else args.stream
     try:
-        if args.model_input is not None:
-            model_inputs[model_name] = args.model_input.split(",")
-
         if rpc:
             assert session_header is not None
             return asyncio.run(start_rpc(
                 model_name, session_id=session_header["id"], stream=stream, model_inputs=model_inputs, **session_options,
             ))
         if args.interactive:
-            asyncio.run(start_interactive(
-                model_name, stream=stream, model_inputs=model_inputs, packages=packages,
-                themes=themes, theme_name=theme_name, **session_options,
-            ))
+            live = LiveSettings(cwd, user_dir, trusted, resources, prepare)
+            asyncio.run(start_interactive(live, stream=stream, directory=None if args.no_session else files.directory,
+                                          tui=not args.no_tui))
             return 0
 
         assert args.prompt is not None  # 单次模式已在参数解析后检查提示词

@@ -4,6 +4,7 @@ import os
 import stat
 import sys
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from water_agent.agent.result import AgentResult
 from water_agent.agent_session import AgentSession
@@ -14,6 +15,9 @@ from water_agent.modes.tree import build_tree_rows
 from water_agent.packages import PackageResources
 from water_agent.skills import expand_skill_command
 from water_agent.themes import SYSTEM, Theme
+from water_agent.tui import TerminalUI
+from water_agent.tui.commands import browse
+from water_agent.tui.settings import LiveSettings, TrustRevoked
 
 
 Reader = Callable[[str], str | Awaitable[str]]
@@ -94,16 +98,22 @@ async def run_interactive(
     themes: dict[str, Theme] | None = None,
     theme_name: str = "system",
     color: bool = False,
+    ui: TerminalUI | None = None,
+    directory: Path | None = None,
+    live: LiveSettings | None = None,
 ) -> None:
     available = {"system": SYSTEM, **(themes or {})}
     theme = available.get(theme_name, SYSTEM)
+    if ui:
+        ui.configure(session, theme, list(available))
+        ui.header()
 
     def plain(value: str) -> str:
         # 终端开启原始颜色输出时，只允许界面生成转义符。
         return value.replace("\x1b", "?") if color else value
 
     def paint(role: str, value: str) -> str:
-        return theme.paint(role, plain(value)) if color else value
+        return theme.paint(role, plain(value)) if color and not ui else value
 
     def print_answer(event: dict) -> None:
         if "text" in event:
@@ -135,7 +145,7 @@ async def run_interactive(
         "auto_compaction_start": print_compaction,
         "auto_compaction_end": print_compaction,
     }
-    printer = TextStreamPrinter(write_chunk, prefix=paint("assistant", "Agent：")) if write_chunk is not None else None
+    printer = TextStreamPrinter(write_chunk, prefix=paint("assistant", "Agent：")) if write_chunk and not ui else None
     if printer is not None:
         def print_delta(event: dict) -> None:
             assert printer is not None
@@ -143,16 +153,23 @@ async def run_interactive(
 
         handlers["text_delta"] = print_delta
         handlers["message_end"] = printer
+    if ui:
+        for kind in ("agent_start", "agent_end", "turn_end", "text_delta", "message_end",
+                     "tool_execution_start", "tool_execution_update", "tool_execution_end"):
+            handlers[kind] = ui.handle
     handle_event = EventDispatcher(handlers)
 
     def notify(value: str, role: str = "notice") -> None:
+        if ui:
+            ui.renderer.line(value, role)
+            return
         if printer is not None:
             printer.finish_line()
         write_line(paint(role, value))
 
     async def submit(text: str) -> None:
         try:
-            history = await session.prompt(text, on_event=handle_event, stream_text=printer is not None)
+            history = await session.prompt(text, on_event=handle_event, stream_text=write_chunk is not None)
         except Exception as error:
             notify(f"错误：{error}", "error")
             return
@@ -197,6 +214,8 @@ async def run_interactive(
         navigating = True
         try:
             selected = await session.navigate_tree(target, summarize=summarize, custom_instructions=focus)
+            if ui and selected is not None:
+                ui.last_batch.clear()
             if selected is None:
                 notify("已保留当前分支。")
             elif selected == target:
@@ -265,9 +284,41 @@ async def run_interactive(
                 except (ValueError, RuntimeError, OSError) as error:
                     notify(f"复制失败：{error}")
                 else:
+                    if ui:
+                        ui.last_batch.clear()
                     notify(f"已切换到独立会话 {path.name}，请继续提问。")
                 continue
             if not command:
+                continue
+            action = command.split(maxsplit=1)[0]
+            if command == "/models" or action in (
+                "/trust", "/settings", "/reload", "/help", "/name", "/tags", "/stats", "/sessions", "/copy", "/expand"
+            ):
+                if running is not None and action not in ("/help", "/expand", "/stats", "/copy"):
+                    notify("请等待当前任务结束或先输入 /cancel。")
+                    continue
+                try:
+                    if action in ("/trust", "/settings", "/reload"):
+                        if live is None:
+                            raise ValueError("当前入口未配置资源重载。")
+                        result = await live.apply(command)
+                        session = live.session
+                        packages, available = live.resources.packages, live.resources.themes
+                        theme = available[live.resources.theme]
+                        if ui:
+                            ui.configure(session, theme, list(available))
+                        if printer:
+                            printer.prefix = paint("assistant", "Agent：")
+                        notify(result)
+                    else:
+                        await browse(command, session, directory, ui, lambda label: _read_input(read_line, label), notify)
+                except TrustRevoked as error:
+                    notify(str(error), "error")
+                    return
+                except EOFError:
+                    return
+                except Exception as error:
+                    notify(f"操作失败：{error}", "error")
                 continue
             if command.split(maxsplit=1)[0] in ("/login", "/logout"):
                 if running is not None:
@@ -316,6 +367,10 @@ async def run_interactive(
                     notify(f"未知主题 {options[1]}，输入 /theme 查看可选主题。", "error")
                 else:
                     theme = available[options[1]]
+                    if live:
+                        live.select_theme(theme.name)
+                    if ui:
+                        ui.configure(session, theme, list(available))
                     if printer is not None:
                         printer.prefix = paint("assistant", "Agent：")
                     notify(f"当前主题：{theme.name}（仅本次会话）")
@@ -372,9 +427,14 @@ async def run_interactive(
                     else:
                         notify("复制到新会话（不含选中节点）" if tree_action == "/fork" else "会话树")
                         for _, line in tree_rows:
-                            write_line(plain(line))
+                            if ui:
+                                ui.renderer.line(line)
+                            else:
+                                write_line(plain(line))
                 elif command == "/new":
                     session.reset()
+                    if ui:
+                        ui.last_batch.clear()
                     notify("已开始新会话。")
                 else:
                     try:

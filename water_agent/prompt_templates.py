@@ -18,8 +18,10 @@ class PromptTemplate:
     argument_hint: str | None = None
 
 
-_RESERVED = {"exit", "cancel", "new", "tree", "fork", "model", "compact", "follow", "steer",
-             "skills", "prompts", "packages", "theme"}
+INTERACTIVE_COMMANDS = {"exit", "cancel", "new", "tree", "fork", "model", "compact", "follow", "steer",
+                        "skills", "prompts", "packages", "theme", "login", "logout", "usage", "thinking",
+                        "trust", "settings", "reload", "sessions", "name", "tags", "stats", "models",
+                        "copy", "expand", "help"}
 _PLACEHOLDER = re.compile(
     r"\$\{(?P<target>[0-9]+|ARGUMENTS|@):-(?P<default>[^}]*)\}"
     r"|\$\{@:(?P<start>[0-9]+)(?::(?P<length>[0-9]+))?\}"
@@ -80,7 +82,7 @@ def substitute_args(content: str, args: list[str]) -> str:
 
 
 def is_reserved_command(name: str) -> bool:
-    return name in _RESERVED or name in MCP_COMMANDS or name.startswith("skill:")
+    return name in INTERACTIVE_COMMANDS or name in MCP_COMMANDS or name.startswith("skill:")
 
 
 def expand_prompt_template(text: str, templates: dict[str, PromptTemplate]) -> str:

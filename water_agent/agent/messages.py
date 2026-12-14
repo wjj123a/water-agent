@@ -31,6 +31,7 @@ class SystemMessage(TypedDict):
 class UserMessage(TypedDict):
     role: Literal["user"]
     content: list[TextBlock | ImageBlock]
+    is_tool_attachment: NotRequired[bool]
 
 
 class AssistantMessage(TypedDict):
@@ -80,6 +81,8 @@ def validate_message(message: object, *, allow_system: bool = True) -> Message:
         raise ValueError("缺少或不支持的消息角色 role")
     if role == "system" and not allow_system:
         raise ValueError("会话文件不能保存 system 消息")
+    if "is_tool_attachment" in message and (role != "user" or not isinstance(message["is_tool_attachment"], bool)):
+        raise ValueError("is_tool_attachment 仅用于用户图片块，必须为布尔值")
     if role == "tool_result":
         _required_string(message, "tool_call_id")
         _required_string(message, "tool_name")

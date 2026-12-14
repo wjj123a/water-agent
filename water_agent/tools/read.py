@@ -1,8 +1,13 @@
 import asyncio
 from collections.abc import Iterator
+from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import TextIO
 
+from PIL import Image
+
+from water_agent.image_attachments import build_image_block, detect_image_mime_type
 from water_agent.tools.truncate import DEFAULT_MAX_BYTES as MAX_BYTES
 from water_agent.tools.truncate import truncate_head, validate_positive_int
 
@@ -11,7 +16,8 @@ MAX_LINES = 2000
 
 READ_TOOL_DEFINITION = {
     "name": "read",
-    "description": f"读取 UTF-8 文本文件，每次最多 {MAX_LINES} 行或 {MAX_BYTES // 1024} KiB。按提示用 offset 续读。",
+    "description": f"读取 UTF-8 文本（每次最多 {MAX_LINES} 行或 {MAX_BYTES // 1024} KiB，offset 续读）"
+                   "或图片（视觉模型可查看图片内容）。",
     "parameters": {
         "type": "object",
         "properties": {
@@ -63,11 +69,38 @@ def _read_page(target: Path, offset: int, limit: int) -> str:
     return page.text
 
 
+@dataclass(frozen=True)
+class ReadImage:
+    description: str
+    block: dict[str, str]
+
+
+def _read_file(target: Path, offset: int, limit: int) -> str | ReadImage:
+    with target.open("rb") as file:
+        head = file.read(64)
+        if detect_image_mime_type(head):
+            if offset != 1 or limit != MAX_LINES:
+                raise ValueError("图片不支持按行读取")
+            data = head + file.read(10 * 1024 * 1024 + 1 - len(head))
+            if len(data) > 10 * 1024 * 1024:
+                raise ValueError("图片超过 10 MiB")
+            mime = detect_image_mime_type(data)
+            if not mime:
+                raise ValueError("不支持此图片格式")
+            with Image.open(BytesIO(data)) as image:
+                size = f"{image.width}×{image.height}"
+                image.verify()
+            return ReadImage(f"图片 {target.name} ({mime}, {size})", build_image_block(data, mime))
+    return _read_page(target, offset, limit)
+
+
 def create_read_tool(cwd: str | Path):
     workspace = Path(cwd)
 
-    async def read(path: str, offset: int = 1, limit: int = MAX_LINES) -> list[dict[str, str]]:
-        text = await asyncio.to_thread(_read_page, workspace / path, offset, limit)
+    async def read(path: str, offset: int = 1, limit: int = MAX_LINES) -> list[dict[str, str]] | ReadImage:
+        text = await asyncio.to_thread(_read_file, workspace / path, offset, limit)
+        if isinstance(text, ReadImage):
+            return text
         return [{"type": "text", "text": text}]
 
     return read

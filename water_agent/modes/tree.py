@@ -13,6 +13,8 @@ def _summary(message: dict) -> str:
         value = f"工具：{message.get('tool_name', '未知')}（{status}）"
     else:
         role = "用户" if message["role"] == "user" else "助手"
+        if message.get("is_tool_attachment"):
+            role = "工具附件"
         parts = []
         for block in message["content"]:
             if block["type"] == "text":

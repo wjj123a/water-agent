@@ -15,6 +15,7 @@ from water_agent.providers.model_registry import ModelSpec
 from water_agent.extensions import ExtensionAPI
 from water_agent.tools.file_mutation import MutationSkipped
 from water_agent.tools.progress import tool_progress
+from water_agent.tools.read import ReadImage
 from water_agent.tools.validation import validate_tool_arguments
 
 
@@ -26,6 +27,7 @@ async def execute_tool_call(
     on_event: Callable[[dict], None] | None = None,
     truncated: bool = False,
     extensions: ExtensionAPI | None = None,
+    image_outputs: dict[str, ReadImage] | None = None,
 ) -> dict:
     name = call["name"]
     identity = {"tool_call_id": call["id"], "tool_name": name}
@@ -40,6 +42,7 @@ async def execute_tool_call(
     emit("tool_execution_start")
 
     is_error = True
+    image = None
     tool = tools.get(name)
     if truncated:
         content = [{"type": "text", "text": "模型输出被截断，请重新生成完整的工具参数。"}]
@@ -59,7 +62,13 @@ async def execute_tool_call(
             if extensions is not None:
                 extensions.check_call(identity, arguments)
             with tool_progress(on_update if on_event is not None else None):
-                content = validate_text_result(await tool(**arguments))
+                result = await tool(**arguments)
+                if isinstance(result, ReadImage):
+                    image = result
+                    hint = "见后续图片附件" if image_outputs is not None else "当前模型不支持图片输入，仅返回文件信息"
+                    content = [{"type": "text", "text": f"{image.description}，{hint}"}]
+                else:
+                    content = validate_text_result(result)
             is_error = False
         except asyncio.CancelledError:
             emit("tool_execution_end", is_error=True, cancelled=True)
@@ -69,10 +78,15 @@ async def execute_tool_call(
 
     if extensions is not None:
         try:
+            original = copy.deepcopy(content) if image else None
             content = extensions.process_result(identity, content, is_error)
+            if image and original != content:
+                image = None
         except Exception as error:
             is_error = True
             content = [{"type": "text", "text": f"扩展处理工具结果失败：{error}"}]
+    if image and not is_error and image_outputs is not None:
+        image_outputs[call["id"]] = image
     emit("tool_execution_end", is_error=is_error)
     return {"role": "tool_result", **identity, "content": content, "is_error": is_error}
 
@@ -247,14 +261,24 @@ async def run_agent(
                 calls = [block for block in reply["content"] if block["type"] == "tool_call"]
                 if calls:
                     truncated = reply.get("stop_reason") == "length"
+                    images: dict[str, ReadImage] = {}
+                    vision = model_spec is not None and "image" in model_spec.input_types
 
                     async def execute(call):
                         return await execute_tool_call(
                             call, tools, definitions_by_name, on_event=on_event, truncated=truncated, extensions=extensions,
+                            image_outputs=images if vision else None,
                         )
 
                     def commit(results: list[dict]) -> None:
                         history.extend(results)
+                        # 先配齐全部工具结果，再按调用顺序走已有的跨协议用户图片通道。
+                        attachments = []
+                        for index, result in enumerate(results, 1):
+                            if image := images.get(result["tool_call_id"]):
+                                attachments.extend([{"type": "text", "text": f"第 {index} 个工具结果附图"}, image.block])
+                        if attachments:
+                            history.append({"role": "user", "is_tool_attachment": True, "content": attachments})
                         if on_tool_batch_completed is not None:
                             # 后续追加的引导输入不能进入本次快照。
                             on_tool_batch_completed(history.copy())

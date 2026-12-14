@@ -187,7 +187,7 @@ def find_cut_point(messages: list[dict], *, keep_recent_tokens: int) -> CutPoint
     candidate = None
     for index in range(len(messages) - 1, start - 1, -1):
         message = messages[index]
-        if message["role"] in ("user", "assistant"):
+        if message["role"] in ("user", "assistant") and not message.get("is_tool_attachment"):
             candidate = index
         total += estimate_tokens(message)
         # 落在工具结果上时，优先从整批结果之后保留。
@@ -203,7 +203,7 @@ def find_cut_point(messages: list[dict], *, keep_recent_tokens: int) -> CutPoint
         return CutPoint(candidate, None)
 
     for index in range(candidate - 1, start - 1, -1):
-        if messages[index]["role"] == "user":
+        if messages[index]["role"] == "user" and not messages[index].get("is_tool_attachment"):
             return CutPoint(candidate, index)
     return None
 

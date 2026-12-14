@@ -43,6 +43,15 @@ def _validate_model_name(name: object) -> str:
     return name.strip()
 
 
+def validate_tags(tags: object) -> list[str]:
+    if not isinstance(tags, list) or len(tags) > 32 or any(
+        not isinstance(tag, str) or not tag or len(tag) > 64 or not tag.isprintable()
+        or any(c.isspace() for c in tag) for tag in tags
+    ):
+        raise ValueError("最多 32 个标签，每个标签为 1 到 64 个非空白可打印字符")
+    return list(dict.fromkeys(tags))
+
+
 def validate_session_name(name: object) -> str:
     if not isinstance(name, str) or not name.strip() or not name.isprintable() or len(name.strip()) > 200:
         raise ValueError("会话名必须为 1 到 200 个可打印字符")
@@ -155,7 +164,7 @@ def _read_preview(file: BinaryIO) -> str | None:
         remaining -= len(raw)
         try:
             row = _decode_record(raw)
-            if row.get("type") in ("model_change", "session_name"):
+            if row.get("type") in ("model_change", "session_name", "session_tags"):
                 continue
             if row.get("type") != "message" or "message" not in row:
                 return "（无法预览）"
@@ -213,6 +222,7 @@ class SessionStore:
         self._header: dict = {}
         self._model_name: str | None = None
         self.name: str | None = None
+        self.tags: list[str] = []
         self.usage_snapshot: dict | None = None
 
     @staticmethod
@@ -258,6 +268,9 @@ class SessionStore:
 
                     if row.get("type") == "model_change":
                         store._model_name = _validate_model_name(row.get("model_name"))
+                        continue
+                    if row.get("type") == "session_tags":
+                        store.tags = validate_tags(row.get("tags"))
                         continue
                     if row.get("type") == "session_name":
                         store.name = validate_session_name(row.get("name"))
@@ -380,6 +393,12 @@ class SessionStore:
                 break
         return entries
 
+    def set_tags(self, tags: list[str]) -> None:
+        tags = validate_tags(tags)
+        if self.tags != tags:
+            self._write_row({**_record("session_tags"), "tags": tags})
+            self.tags = tags
+
     def set_name(self, name: str) -> None:
         name = validate_session_name(name)
         if self.name != name:
@@ -396,8 +415,10 @@ class SessionStore:
 
     @classmethod
     def memory_jsonl(cls, cwd: Path, session_id: str, name: str | None, model: str | None,
-                     messages: list[dict], usage: UsageStats) -> bytes:
+                     messages: list[dict], usage: UsageStats, tags: list[str] | None = None) -> bytes:
         rows = [{**cls.new_header(cwd), "id": session_id}]
+        if tags:
+            rows.append({**_record("session_tags"), "tags": validate_tags(tags)})
         if name:
             rows.append({**_record("session_name"), "name": name})
         if model:
@@ -536,12 +557,15 @@ class SessionStore:
         target = type(self)(self._path.with_name(f"{header['id']}.jsonl"))
         target._header = header
         target.name = self.name
+        target.tags = self.tags.copy()
         target._model_name = self._model_name if model_name is None else _validate_model_name(model_name)
         # 文件名冲突时直接抛错，清理范围仅限本次成功创建的文件。
         file = target.path.open("xb")
         try:
             with file:
                 file.write(_encode(header))
+                if target.tags:
+                    file.write(_encode({**_record("session_tags"), "tags": target.tags}))
                 if target.name is not None:
                     file.write(_encode({**_record("session_name"), "name": target.name}))
                 if target._model_name is not None:

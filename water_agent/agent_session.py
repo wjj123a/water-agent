@@ -28,6 +28,7 @@ from water_agent.providers.model_registry import ModelSpec, RegisteredModel, req
 from water_agent.resources import expand_user_input
 from water_agent.session_store import (
     SessionContext, SessionStore, build_session_context, branch_summary_message, page_bounds, validate_session_name,
+    validate_tags,
 )
 from water_agent.startup import SessionFiles
 from water_agent.skills import Skill, format_skills_for_prompt
@@ -64,6 +65,7 @@ class AgentSession:
         self._available_models = available_models
         self._memory_id: str | None = None
         self.session_name: str | None = None
+        self.session_tags: list[str] = []
         self.credentials = credentials
         self.retry = RetryPolicy.parse(retry)
         self.model_options = ModelOptions().merge(model_options)
@@ -95,6 +97,7 @@ class AgentSession:
         if initial_store is not None:
             self._store = initial_store
             self.session_name = initial_store.name
+            self.session_tags = initial_store.tags.copy()
             self.usage_stats = initial_store.restore_usage()
             self.messages.extend(build_session_context(initial_store.get_branch()).to_messages())
             self._saved_count = len(self.messages)
@@ -265,7 +268,16 @@ class AgentSession:
     def get_fork_messages(self) -> list[dict]:
         return [{"entry_id": row["id"], "text": "".join(
             block["text"] for block in row["message"]["content"] if block["type"] == "text"
-        )} for row in self.get_entries() if row["type"] == "message" and row["message"]["role"] == "user"]
+        )} for row in self.get_entries() if row["type"] == "message" and row["message"]["role"] == "user"
+            and not row["message"].get("is_tool_attachment")]
+
+    def set_session_tags(self, tags: list[str]) -> None:
+        if self._running:
+            raise RuntimeError("请等待当前任务结束后再修改标签")
+        tags = validate_tags(tags)
+        if self._store is not None:
+            self._store.set_tags(tags)
+        self.session_tags = tags
 
     def set_session_name(self, name: str) -> None:
         if self._running:
@@ -277,7 +289,8 @@ class AgentSession:
 
     def get_session_stats(self) -> dict:
         messages = self._store.get_messages() if self._store else self.messages
-        counts = {role: sum(m["role"] == role for m in messages) for role in ("user", "assistant", "tool_result")}
+        counts = {role: sum(m["role"] == role and not m.get("is_tool_attachment") for m in messages)
+                  for role in ("user", "assistant", "tool_result")}
         calls = sum(b["type"] == "tool_call" for m in messages for b in m["content"])
         return {"session_id": self.session_id, "name": self.session_name, "model": self.model_name,
                 "session_file": str(self.session_file) if self.session_file else None,
@@ -293,7 +306,7 @@ class AgentSession:
                 raise ValueError("空会话没有可恢复的记录")
             return self._store.snapshot_jsonl()
         return SessionStore.memory_jsonl(self.cwd, self.session_id, self.session_name, self.model_name,
-                                         self.messages, self.usage_stats)
+                                         self.messages, self.usage_stats, self.session_tags)
 
     def _prepare_navigation(self, entry_id: str) -> SessionStore:
         if self._running:
@@ -318,6 +331,7 @@ class AgentSession:
         """存储层写入成功后才替换上下文和保存位置。"""
         self._store = store
         self.session_name = store.name
+        self.session_tags = store.tags.copy()
         if reason in ("fork", "clone"):
             self.usage_stats = store.restore_usage()
         self.messages = messages
@@ -454,11 +468,24 @@ class AgentSession:
             self.model, self.model_name = selected, name
             self.model_options, self.context_budget = options, budget
             self._store, self.session_name = target, target.name
+            self.session_tags = target.tags.copy()
             self.messages, self._saved_count = messages, saved
             self.usage_stats = usage
             self._clear_queues()
         finally:
             self._running = False
+
+    def inherit_history(self, source: "AgentSession") -> None:
+        """重载后接管同一会话的历史与保存位置，系统提示由新资源构建。"""
+        if self._running or source._running or self.cwd != source.cwd or self.model_name != source.model_name:
+            raise RuntimeError("只能在空闲时重载同一工作区和模型")
+        prefix = self._initial_messages()
+        start = len(source._initial_messages())
+        self.messages = [*prefix, *source.messages[start:]]
+        self._saved_count = source._saved_count - start + len(prefix)
+        self._store, self._memory_id = source._store, source._memory_id
+        self.session_name, self.session_tags = source.session_name, source.session_tags.copy()
+        self.usage_stats = source.usage_stats
 
     def reset(self) -> None:
         """开始新对话，保留初始系统提示词和当前模型、工具配置。"""
@@ -480,6 +507,7 @@ class AgentSession:
         else:
             self._memory_id = uuid4().hex
         self.session_name = None
+        self.session_tags = []
         self.usage_stats = UsageStats()
         self._saved_count = len(self.messages)
 
@@ -504,6 +532,8 @@ class AgentSession:
             if self._store_factory is None:
                 return
             self._store = self._store_factory()
+        if self.session_tags != self._store.tags:
+            self._store.set_tags(self.session_tags)
         if self.session_name is not None and self._store.name != self.session_name:
             self._store.set_name(self.session_name)
 
