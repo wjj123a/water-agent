@@ -124,7 +124,7 @@ class SdkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_model_error_and_truncation_keep_diagnostics_in_result(self):
         self.create.side_effect = [ConnectionError("offline"), reply("部分", "length")]
-        async with self.agent(persist=False) as agent:
+        async with self.agent(persist=False, retry={"max_retries": 0}) as agent:
             failed = await agent.prompt("第一问")
             self.assertFalse(failed.ok)
             self.assertEqual((failed.stop_reason, failed.error), ("error", "offline"))

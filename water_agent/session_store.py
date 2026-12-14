@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import BinaryIO, Self
 from uuid import uuid4
 
+from water_agent.usage import UsageStats
 from water_agent.agent.messages import (
     check_tool_pairs, interrupted_tool_result, iter_replay, pending_tool_calls, validate_message,
 )
@@ -186,6 +187,7 @@ class SessionStore:
         self._size = 0
         self._header: dict = {}
         self._model_name: str | None = None
+        self.usage_snapshot: dict | None = None
 
     @staticmethod
     def new_header(cwd: str | Path) -> dict:
@@ -356,6 +358,8 @@ class SessionStore:
             **_record("compaction"), "parent_id": self._leaf_id, "summary": summary,
             "first_kept_entry_id": first_kept_entry_id, "tokens_before": tokens_before,
         }
+        if self.usage_snapshot is not None:
+            row["usage_totals"] = self.usage_snapshot
         self._check_compaction(row)
         self._write_row(row)
         self._index_entry(row)
@@ -434,12 +438,28 @@ class SessionStore:
         self._size += len(data)
 
     def _index_entry(self, row: dict) -> None:
+        if "usage_totals" in row:
+            UsageStats.restore(row["usage_totals"])
+            self.usage_snapshot = row["usage_totals"]
         self._entries[row["id"]] = row
         self._leaf_id = row["id"]
+
+    def restore_usage(self) -> UsageStats:
+        """快照覆盖所有已完成请求。旧文件只统计保存过的助手用量。"""
+        if self.usage_snapshot is not None:
+            return UsageStats.restore(self.usage_snapshot)
+        totals = UsageStats()
+        for row in self._entries.values():
+            message = row.get("message", {})
+            if message.get("role") == "assistant":
+                totals.record(message.get("usage"))
+        return totals
 
     def append_message(self, message: dict) -> str:
         validate_message(message, allow_system=False)
         row = {**_record("message"), "parent_id": self._leaf_id, "message": deepcopy(message)}
+        if message["role"] == "assistant" and self.usage_snapshot is not None:
+            row["usage_totals"] = self.usage_snapshot
         self._write_row(row)
         self._index_entry(row)
         return row["id"]

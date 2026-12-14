@@ -15,6 +15,8 @@ from water_agent.providers.model_registry import (
     CHAT_API, ModelRegistry, ModelSpec, RegisteredModel, normalize_model_input, parse_models, require_image_input,
 )
 from water_agent.providers.auth import CredentialResolver
+from water_agent.model_requests import RetryPolicy
+from water_agent.providers.options import ModelOptions
 from water_agent.providers.clients import ProviderClients, known_provider
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL
 from water_agent.providers.protocols.transport import PROVIDERS
@@ -30,6 +32,8 @@ async def create_session(
     client_factory,
     credentials: CredentialResolver | None = None,
     allow_login: bool = False,
+    retry: RetryPolicy | dict | None = None,
+    model_options: ModelOptions | dict | None = None,
     base_url: str | None = None,
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
@@ -126,6 +130,8 @@ async def create_session(
             resolve_model(model_name, needs_images, startup=True),
             tools,
             credentials=credentials,
+            retry=retry,
+            model_options=model_options,
             model_name=model_name,
             resolve_model=resolve_model,
             system_prompt=system_prompt,
@@ -153,6 +159,8 @@ async def run_prompt(
     *,
     client_factory,
     credentials: CredentialResolver | None = None,
+    retry: RetryPolicy | dict | None = None,
+    model_options: ModelOptions | dict | None = None,
     base_url: str | None = None,
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
@@ -185,6 +193,8 @@ async def run_prompt(
         model_name,
         client_factory=client_factory,
         credentials=credentials,
+        retry=retry,
+        model_options=model_options,
         base_url=base_url,
         cwd=cwd,
         enabled_tools=enabled_tools,

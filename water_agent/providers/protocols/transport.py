@@ -203,8 +203,11 @@ def http_transport(
                 except (ValueError, AttributeError):
                     code, message = None, response.reason_phrase
                 error = _redact_error({"type": "error", "message": message, "code": code}, headers)
-                raise ProviderError(f"HTTP {response.status_code} {error['message']}",
-                                    str(error["code"]) if code else None)
+                failure = ProviderError(f"HTTP {response.status_code} {error['message']}",
+                                        str(error["code"]) if code else None)
+                failure.status_code = response.status_code
+                failure.response = response
+                raise failure
             response.raise_for_status()
             if stream and "application/json" not in response.headers.get("content-type", ""):
                 async for event in _sse(response):
@@ -224,12 +227,13 @@ class BedrockTransport:
         self.profile = profile
 
     def _client(self) -> Any:
+        from botocore.config import Config  # type: ignore[import-untyped]
         from botocore.session import get_session  # type: ignore[import-untyped]
         region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
         session = get_session()
         if self.profile:
             session.set_config_variable("profile", self.profile)
-        return session.create_client("bedrock-runtime", region_name=region)
+        return session.create_client("bedrock-runtime", region_name=region, config=Config(retries={"total_max_attempts": 1}))
 
     async def __call__(self, payload: dict, stream: bool) -> AsyncGenerator[dict, None]:
         if self.client is None:

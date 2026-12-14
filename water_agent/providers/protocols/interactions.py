@@ -73,5 +73,6 @@ def feed(reply: Reply, event: dict) -> None:
             _step(reply, i, step)
         if usage := data.get("usage"):
             reply.tokens(usage.get("total_input_tokens", 0), usage.get("total_output_tokens", 0) +
-                         usage.get("total_thought_tokens", 0), usage.get("total_tokens"))
+                         usage.get("total_thought_tokens", 0), usage.get("total_tokens"),
+                         cache_read_tokens=usage.get("total_cached_tokens"), reasoning_tokens=usage.get("total_thought_tokens"))
         reply.stop(data["status"])

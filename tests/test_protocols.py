@@ -149,8 +149,9 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
                 reply = await adapter(api, send)(HISTORY)
                 self.assertEqual(modes, [api in ("openai-codex-responses", "google-interactions", "pi-messages")])
+                usage = {**USAGE, "cache_read_tokens": 3} if api == "anthropic-messages" else USAGE
                 self.assertEqual(reply, {"role": "assistant", "stop_reason": "stop",
-                                        "content": [{"type": "text", "text": "蓝色"}], "usage": USAGE})
+                                        "content": [{"type": "text", "text": "蓝色"}], "usage": usage})
 
     async def test_truncated_calls_cannot_execute_in_any_protocol(self):
         for api in PROTOCOLS:

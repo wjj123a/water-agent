@@ -47,7 +47,9 @@ def _usage(reply: Reply, data: dict) -> None:
     inputs = old.get("input_tokens", 0)
     if "input_tokens" in data:
         inputs = data["input_tokens"] + data.get("cache_read_input_tokens", 0) + data.get("cache_creation_input_tokens", 0)
-    reply.tokens(inputs, data.get("output_tokens", old.get("output_tokens", 0)))
+    reply.tokens(inputs, data.get("output_tokens", old.get("output_tokens", 0)),
+                 cache_read_tokens=data.get("cache_read_input_tokens", old.get("cache_read_tokens")),
+                 cache_write_tokens=data.get("cache_creation_input_tokens", old.get("cache_write_tokens")))
 
 
 def feed(reply: Reply, event: dict) -> None:

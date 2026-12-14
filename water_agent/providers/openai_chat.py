@@ -2,6 +2,8 @@ import json
 import math
 from collections.abc import Callable
 
+import httpx
+
 from water_agent.agent.messages import validate_message
 
 
@@ -28,7 +30,27 @@ def _decode_tool_call(call_id: str, name: str, raw_arguments: str | None, *, tru
     return call
 
 
-def build_model_error(error, text="", usage=None):
+class ModelFailure(dict):
+    """重试依据只在进程内传递，不进入 JSONL、提示词或错误事件。"""
+
+    def __init__(self, message: dict, error: Exception, partial: bool):
+        super().__init__(message)
+        self.partial = partial
+        self.status = getattr(error, "status_code", None)
+        self.transient = isinstance(error, (TimeoutError, ConnectionError, httpx.TransportError)) or (
+            type(error).__name__ in {"APITimeoutError", "APIConnectionError", "EndpointConnectionError",
+                                     "ReadTimeoutError", "ConnectTimeoutError"}
+        )
+        response = getattr(error, "response", None)
+        if isinstance(response, dict):
+            self.status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code := response.get("Error", {}).get("Code"):
+                self["error_code"] = code
+        retry_after = getattr(response, "headers", {}).get("retry-after", "")
+        self.retry_after_ms = int(retry_after) * 1000 if retry_after.isdecimal() and len(retry_after) <= 12 else 0
+
+
+def build_model_error(error, text="", usage=None, *, partial=False):
     content = [{"type": "text", "text": text}] if text else []
     message = build_assistant_message(content, "error", usage)
     message["error_message"] = str(error)
@@ -43,7 +65,7 @@ def build_model_error(error, text="", usage=None):
             message["error_message"] = body["message"]
     if isinstance(code, str) and code:
         message["error_code"] = code
-    return message
+    return ModelFailure(message, error, partial)
 
 
 class OpenAIChatModel:
@@ -55,8 +77,9 @@ class OpenAIChatModel:
 
     async def __call__(
         self, messages, *, on_text_delta: Callable[[str], None] | None = None, allow_tools: bool = True,
+        request_options: dict | None = None,
     ):
-        request = {"model": self.model_name}
+        request = {"model": self.model_name, **(request_options or {})}
 
         if allow_tools and self.tool_definitions:
             request["tools"] = [
@@ -95,7 +118,7 @@ class OpenAIChatModel:
 async def collect_text_stream(response, *, on_text_delta: Callable[[str], None] | None = None):
     parts: list[str] = []
     finish_reason = None
-    tool_calls_buffer = {}
+    tool_calls_buffer: dict[int, dict] = {}
     usage = None
 
     # 只将读取响应时的异常转成模型错误，输出回调的异常交给调用方。
@@ -106,7 +129,7 @@ async def collect_text_stream(response, *, on_text_delta: Callable[[str], None] 
         except StopAsyncIteration:
             break
         except Exception as error:
-            return build_model_error(error, text="".join(parts), usage=usage)
+            return build_model_error(error, text="".join(parts), usage=usage, partial=bool(tool_calls_buffer))
 
         chunk_usage = getattr(chunk, "usage", None)
         if chunk_usage:
@@ -213,4 +236,12 @@ def build_assistant_message(content, stop_reason, usage=None):
             "output_tokens": usage.completion_tokens,
             "total_tokens": usage.total_tokens,
         }
+        cached = getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", None)
+        reasoning = getattr(getattr(usage, "completion_tokens_details", None), "reasoning_tokens", None)
+        if cached:
+            message["usage"]["cache_read_tokens"] = cached
+        if reasoning:
+            message["usage"]["reasoning_tokens"] = reasoning
+        if getattr(usage, "cost_usd", None) is not None:
+            message["usage"]["cost_usd"] = usage.cost_usd
     return message

@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--interactive", action="store_true",
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
              "/model 查看或切换模型，/tree 查看并切换分支，/fork 复制所选节点之前的历史，"
+             "/thinking [等级] [预算] 设置推理，/usage 查看用量和费用，"
              "/compact [--keep N] [摘要重点] 手动压缩，默认保留约 20000 个 token，"
              "/skills 查看技能，/skill:名称 [请求] 加载技能，/prompts 查看提示词模板，"
              "/packages 查看资源包，/theme [名称] 查看或切换主题，"
@@ -114,6 +115,14 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         help="实时显示回复，交互、JSON 和 RPC 模式默认开启，单次文本提问默认关闭",
     )
     parser.add_argument("--model", help="指定本次模型，优先于会话记录和配置文件")
+    parser.add_argument("--temperature", type=float, help="采样温度")
+    parser.add_argument("--top-p", type=float, help="核采样概率")
+    parser.add_argument("--max-output-tokens", type=int, help="本次请求的最大输出 token 数")
+    parser.add_argument("--thinking", help="模型声明支持的推理等级")
+    parser.add_argument("--thinking-budget", type=int, help="推理 token 预算")
+    parser.add_argument("--max-retries", type=int, help="最大重试次数，0 表示关闭")
+    parser.add_argument("--retry-delay-ms", type=int, help="首次退避等待毫秒数")
+    parser.add_argument("--max-retry-delay-ms", type=int, help="单次退避最长毫秒数")
     parser.add_argument(
         "--context-window", type=int, metavar="N",
         help="上下文窗口大小（token），超预算时尝试压缩已保存的历史，仍超预算则停止发送",
@@ -282,6 +291,11 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         decisions = load_trust_file(user_dir / "trust.json")
         trusted = resolve_project_trust(cwd, decisions, override=args.trust_override)
         cli = {
+            "model_options": {k: getattr(args, k) for k in (
+                "temperature", "top_p", "max_output_tokens", "thinking", "thinking_budget"
+            ) if getattr(args, k) is not None},
+            "retry": {k: v for k, v in (("max_retries", args.max_retries), ("base_delay_ms", args.retry_delay_ms),
+                                        ("max_delay_ms", args.max_retry_delay_ms)) if v is not None},
             "model_name": AGNES_TEST_MODEL if args.agnes and args.model is None else args.model,
             "base_url": AGNES_CN_BASE_URL if args.agnes else args.base_url,
             "enabled_tools": args.enabled_tools,
@@ -360,6 +374,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd, header=session_header)
 
     session_options = {
+        "retry": settings.get("retry"),
+        "model_options": settings.get("model_options"),
         "context_budget": context_budget,
         "auto_compact": not args.no_auto_compact,
         "models": models,

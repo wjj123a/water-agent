@@ -10,6 +10,9 @@ from water_agent.providers.openai_chat import _decode_tool_call, build_model_err
 
 
 class ProviderError(RuntimeError):
+    status_code: int | None = None
+    response: Any = None
+
     def __init__(self, message: str, code: str | None = None):
         super().__init__(message)
         self.code = code
@@ -60,6 +63,7 @@ class Reply:
     reason: str | None = None
     pending_reason: str | None = None
     metadata: dict = field(default_factory=dict)
+    summaries: dict[tuple[int, int], str] = field(default_factory=dict)
 
     def text(self, index: int, value: str, *, final: bool = False) -> None:
         if not value:
@@ -88,8 +92,9 @@ class Reply:
             block["raw"] += fragment
         return block
 
-    def tokens(self, inputs: int = 0, outputs: int = 0, total: int | None = None) -> None:
+    def tokens(self, inputs: int = 0, outputs: int = 0, total: int | None = None, **details) -> None:
         self.usage = {"input_tokens": inputs, "output_tokens": outputs, "total_tokens": total or inputs + outputs}
+        self.usage.update({k: v for k, v in details.items() if v is not None and (v or k == "cost_usd")})
 
     def stop(self, reason: str) -> None:
         if reason in ("stop", "end_turn", "stop_sequence", "completed", "STOP", "finish"):
@@ -109,7 +114,7 @@ class Reply:
 
     def failure(self, error: Exception) -> dict:
         text = "".join(b["text"] for b in self.blocks.values() if b["type"] == "text")
-        message = build_model_error(error, text=text)
+        message = build_model_error(error, text=text, partial=bool(self.blocks))
         if self.usage is not None:
             message["usage"] = self.usage
         return message
@@ -135,6 +140,8 @@ class Reply:
         if calls and self.reason == "stop":
             self.reason = "tool_use"
         result: dict = {"role": "assistant", "stop_reason": self.reason, "content": content}
+        if self.summaries:
+            result["reasoning_summary"] = "\n".join(self.summaries[k] for k in sorted(self.summaries))
         if self.usage is not None:
             result["usage"] = self.usage
         if self.metadata:

@@ -64,4 +64,6 @@ def feed(reply: Reply, event: dict) -> None:
         if key.endswith("Exception"):
             raise ValueError(data.get("message", key))
     if usage := event.get("metadata", event).get("usage"):
-        reply.tokens(usage["inputTokens"], usage["outputTokens"], usage.get("totalTokens"))
+        read, write = usage.get("cacheReadInputTokens", 0), usage.get("cacheWriteInputTokens", 0)
+        reply.tokens(usage["inputTokens"] + read + write, usage["outputTokens"], usage.get("totalTokens"),
+                     cache_read_tokens=read, cache_write_tokens=write)

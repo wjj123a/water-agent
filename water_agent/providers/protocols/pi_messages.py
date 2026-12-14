@@ -62,7 +62,8 @@ def feed(reply: Reply, event: dict) -> None:
     elif kind in ("done", "error"):
         if usage := event.get("usage"):
             reply.tokens(usage["input"] + usage.get("cacheRead", 0) + usage.get("cacheWrite", 0),
-                         usage["output"], usage.get("totalTokens"))
+                         usage["output"], usage.get("totalTokens"), cache_read_tokens=usage.get("cacheRead"),
+                         cache_write_tokens=usage.get("cacheWrite"))
         if kind == "error" and event.get("reason") != "aborted":
             raise ValueError(event.get("errorMessage") or "Pi 请求失败")
         reply.stop(event["reason"])

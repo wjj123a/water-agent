@@ -154,7 +154,7 @@ class CliTests(unittest.TestCase):
 
         with chdir(Path.home()), patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}, clear=True):
             with redirect_stdout(stdout), redirect_stderr(stderr):
-                status = main(["Say hello.", "--model", "test-model"], client_factory=factory)
+                status = main(["Say hello.", "--model", "test-model", "--max-retries", "0"], client_factory=factory)
 
         self.assertEqual(status, 1)
         self.assertEqual(stdout.getvalue(), "")

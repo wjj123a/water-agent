@@ -73,4 +73,5 @@ def feed(reply: Reply, event: dict) -> None:
             reply.stop(reason)
     if usage := event.get("usageMetadata"):
         reply.tokens(usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0) +
-                     usage.get("thoughtsTokenCount", 0), usage.get("totalTokenCount"))
+                     usage.get("thoughtsTokenCount", 0), usage.get("totalTokenCount"),
+                     cache_read_tokens=usage.get("cachedContentTokenCount"), reasoning_tokens=usage.get("thoughtsTokenCount"))

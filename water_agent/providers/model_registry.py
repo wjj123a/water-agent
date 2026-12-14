@@ -3,6 +3,9 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from water_agent.usage import TokenPrices
+from .options import LEVELS
+
 
 CHAT_API = "openai-completions"
 
@@ -36,11 +39,26 @@ class ModelSpec:
     input_types: tuple[str, ...] = ("text",)
     context_window: int | None = None
     max_output_tokens: int | None = None
+    thinking_levels: tuple[str, ...] = ()
+    thinking_mode: str | None = None
+    pricing: TokenPrices | dict | None = None
 
     def __post_init__(self) -> None:
         for field in ("provider", "model_id", "api"):
             _check_name(getattr(self, field), field)
         object.__setattr__(self, "input_types", normalize_model_input(self.input_types))
+        if not isinstance(self.thinking_levels, (list, tuple)) or any(v not in LEVELS for v in self.thinking_levels):
+            raise ValueError("thinking_levels 必须为支持的推理等级列表")
+        object.__setattr__(self, "thinking_levels", tuple(self.thinking_levels))
+        if self.thinking_mode not in (None, "adaptive", "budget"):
+            raise ValueError("thinking_mode 必须为 adaptive 或 budget")
+        if isinstance(self.pricing, dict):
+            try:
+                object.__setattr__(self, "pricing", TokenPrices(**self.pricing))
+            except TypeError:
+                raise ValueError("pricing 包含未知单价") from None
+        elif self.pricing is not None and not isinstance(self.pricing, TokenPrices):
+            raise ValueError("pricing 必须是单价对象")
         for field in ("context_window", "max_output_tokens"):
             value = getattr(self, field)
             if value is not None and (type(value) is not int or value <= 0):

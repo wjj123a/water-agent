@@ -34,6 +34,7 @@ class ProtocolModel:
 
     async def __call__(
         self, messages: list[dict], *, on_text_delta: Callable[[str], None] | None = None, allow_tools: bool = True,
+        request_options: dict | None = None,
     ) -> dict:
         reply = Reply(self.spec)
         stream = on_text_delta is not None or self.spec.api in STREAM_ONLY
@@ -43,6 +44,8 @@ class ProtocolModel:
                 if any(b["type"] == "image" for b in message["content"]):
                     require_image_input(self.spec.model_id, self.spec.input_types)
             payload = self.codec.encode(self.spec, messages, self.tools if allow_tools else [], stream)
+            if request_options:
+                payload.update(request_options)
             events = self.send(payload, stream)
         except Exception as error:
             return reply.failure(error)

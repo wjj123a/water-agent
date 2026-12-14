@@ -41,6 +41,9 @@ class ProviderClients:
             if provider not in self.clients or self.clients[provider][0] != credential:
                 url = AGNES_CN_BASE_URL if provider == "agnes" else self.openai_url
                 client = create_openai_client(self.factory, api_key=credential.key, base_url=url)
+                # 请求退避统一交给会话，避免 SDK 嵌套重试。
+                if type(client).__module__.startswith("openai") and hasattr(client, "max_retries"):
+                    client.max_retries = 0
                 self.stack.push_async_callback(client.close)
                 self.clients[provider] = (credential, client)
             client = self.clients[provider][1]

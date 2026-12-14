@@ -4,6 +4,8 @@ from pathlib import Path
 
 from water_agent.packages import package_specs
 from water_agent.providers.model_registry import normalize_model_input, parse_models
+from water_agent.model_requests import RetryPolicy
+from water_agent.providers.options import ModelOptions
 
 
 def merge_settings(
@@ -27,7 +29,9 @@ def merge_settings(
     for layer in layers:
         for key, value in layer.items():
             # 4. 跳过值为 None 的字段
-            if key == "packages" and value is not None:
+            if key in ("model_options", "retry") and isinstance(value, dict):
+                merged[key] = {**(merged.get(key) or {}), **value}
+            elif key == "packages" and value is not None:
                 merged[key] = [*merged.get(key, []), *value]
             elif value is not None:
                 merged[key] = value
@@ -55,6 +59,8 @@ def load_settings_file(path: Path) -> dict:
 
     try:
         parse_models(settings.get("models"))
+        ModelOptions().merge(settings.get("model_options"))
+        RetryPolicy.parse(settings.get("retry"))
     except ValueError as error:
         raise ValueError(f"{path} 中的 {error}") from error
 

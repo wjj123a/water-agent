@@ -124,6 +124,9 @@ async def run_interactive(
         ToolStatusPrinter(lambda line: write_line(paint(role, line)))(event)
 
     handlers: dict[str, Callable[[dict], None]] = {
+        "auto_retry_start": lambda e: notify(
+            f"将在 {e['delay_ms'] / 1000:g} 秒后重试（{e['attempt']}/{e['max_attempts']}），可输入 /cancel。"),
+        "reasoning_summary": lambda e: notify(f"推理摘要：{e['text']}"),
         "tool_execution_start": print_tool,
         "tool_execution_update": print_tool,
         "tool_execution_end": print_tool,
@@ -253,6 +256,25 @@ async def run_interactive(
                     notify("已取消登录。")
                 except (ValueError, RuntimeError, OSError) as error:
                     notify(f"凭据操作失败：{error}", "error")
+                continue
+            if command == "/usage":
+                notify(session.usage_stats.format())
+                continue
+            if command.split(maxsplit=1)[0] == "/thinking":
+                args = command.split()[1:]
+                try:
+                    if len(args) > 2 or (len(args) == 2 and not args[1].isdecimal()):
+                        raise ValueError("用法：/thinking [等级] [预算]")
+                    if args:
+                        if running is not None:
+                            raise RuntimeError("请等待任务结束后再切换推理等级")
+                        session.set_thinking(args[0], int(args[1]) if len(args) == 2 else None)
+                    levels = session.model_spec.thinking_levels if session.model_spec else ()
+                    current = session.model_options
+                    notify(f"当前推理等级：{current.thinking or '默认'}，预算：{current.thinking_budget or '默认'}，"
+                           f"可用等级：{', '.join(levels) or '未声明'}")
+                except (ValueError, RuntimeError) as error:
+                    notify(str(error), "error")
                 continue
             if command == "/packages":
                 if packages is None or not (packages.active or packages.disabled):

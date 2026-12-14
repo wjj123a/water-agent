@@ -5,6 +5,7 @@ import inspect
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 from uuid import uuid4
@@ -15,6 +16,8 @@ from water_agent.agent_session import AgentSession
 from water_agent.app import create_session
 from water_agent.compaction import ContextBudget
 from water_agent.config import load_settings
+from water_agent.model_requests import RetryPolicy
+from water_agent.providers.options import ModelOptions
 from water_agent.extensions import ExtensionSource
 from water_agent.mcp import McpServer
 from water_agent.mcp_context import McpContext
@@ -91,8 +94,23 @@ class Agent:
         finally:
             self._active = None
 
+    @property
+    def usage(self) -> dict:
+        return asdict(self._session.usage_stats)
+
+    @property
+    def model_options(self) -> ModelOptions:
+        return self._session.model_options
+
+    def set_thinking(self, level: str, budget: int | None = None) -> None:
+        self._check_open()
+        if self._active is not None:
+            raise RuntimeError("当前会话正在运行")
+        self._session.set_thinking(level, budget)
+
     async def prompt(
         self, text: str, *, stream: bool = True, images: list[dict[str, str]] | None = None,
+        options: ModelOptions | dict | None = None,
     ) -> AgentResult:
         """提交一次输入。模型拒绝或截断通过结果报告，预算和存储异常向上传递。"""
         async def submit() -> AgentResult:
@@ -100,7 +118,7 @@ class Agent:
                 require_image_input(self._session.model_name or "", self._model_input)
             history = await self._session.prompt(
                 text, images=deepcopy(images), on_event=self._emit if self._listeners else None,
-                stream_text=stream,
+                stream_text=stream, options=options,
             )
             return AgentResult.from_history(history)
 
@@ -139,6 +157,8 @@ async def create_agent(
     *,
     agnes: bool = False,
     credentials: CredentialResolver | None = None,
+    retry: RetryPolicy | dict | None = None,
+    model_options: ModelOptions | dict | None = None,
     base_url: str | None = None,
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
@@ -176,11 +196,14 @@ async def create_agent(
 
     # 会话仅记录模型名。即使恢复了模型名，也要沿用调用方选定的服务地址。
     settings = {}
-    if model_name is None or models is None:
-        configured = load_settings(workspace, {}, user_dir=user_dir)
-        # 显式传入别名也要查目录。未配置目录的旧调用仍由调用方指定服务。
-        if model_name is None or configured.get("models") is not None:
-            settings = configured
+    configured = load_settings(workspace, {}, user_dir=user_dir)
+    if model_name is None or (models is None and configured.get("models") is not None):
+        settings = configured
+    options = ModelOptions().merge(configured.get("model_options")).merge(model_options)
+    if retry is None:
+        retry = configured.get("retry")
+    elif isinstance(retry, dict):
+        retry = {**(configured.get("retry") or {}), **retry}
     if agnes:
         base_url = AGNES_CN_BASE_URL
     elif base_url is None:
@@ -206,6 +229,7 @@ async def create_agent(
     async with create_session(
         model_name, client_factory=client_factory, base_url=base_url, cwd=workspace,
         credentials=credentials,
+        retry=retry, model_options=options,
         enabled_tools=enabled_tools or [], system_prompt=system_prompt,
         tool_execution=tool_execution,
         store_factory=new_store if persist else None, initial_store=initial,

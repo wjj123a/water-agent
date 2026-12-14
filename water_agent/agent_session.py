@@ -1,7 +1,7 @@
 import inspect
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +16,9 @@ from water_agent.prompt_templates import PromptTemplate
 from water_agent.extensions import ExtensionAPI
 from water_agent.mcp_context import McpContext, is_mcp_command
 from water_agent.providers.auth import CredentialResolver
+from water_agent.model_requests import RetryPolicy, request_model
+from water_agent.providers.options import ModelOptions, wire_options
+from water_agent.usage import UsageStats
 from water_agent.providers.model_registry import ModelSpec, RegisteredModel, require_image_input
 from water_agent.resources import expand_user_input
 from water_agent.session_store import SessionContext, SessionStore, build_session_context
@@ -30,6 +33,8 @@ class AgentSession:
         *,
         model_name: str | None = None,
         credentials: CredentialResolver | None = None,
+        retry: RetryPolicy | dict | None = None,
+        model_options: ModelOptions | dict | None = None,
         resolve_model: Callable[[str, bool], Callable[..., Awaitable[dict]]] | None = None,
         system_prompt: str | None = None,
         tool_definitions: list[dict] | None = None,
@@ -46,6 +51,10 @@ class AgentSession:
         self.model = model
         self.model_name = model_name
         self.credentials = credentials
+        self.retry = RetryPolicy.parse(retry)
+        self.model_options = ModelOptions().merge(model_options)
+        if self.model_spec:
+            wire_options(self.model_spec, self.model_options)
         self._resolve_model = resolve_model
         self.tools = tools
         self.tool_definitions = tool_definitions
@@ -71,6 +80,7 @@ class AgentSession:
                 self.prompt_templates.pop(name, None)
         if initial_store is not None:
             self._store = initial_store
+            self.usage_stats = initial_store.restore_usage()
             self.messages.extend(build_session_context(initial_store.get_branch()).to_messages())
             self._saved_count = len(self.messages)
             # 恢复提示在保存位置之后，继续写入时先补齐，打开后直接退出不会改动文件。
@@ -128,6 +138,15 @@ class AgentSession:
             return replace(budget, context_window=window)
         return budget
 
+    def set_thinking(self, level: str, budget: int | None = None) -> None:
+        if self._running:
+            raise RuntimeError("请等待当前任务结束后再切换推理等级")
+        if self.model_spec is None:
+            raise ValueError("当前模型没有声明推理能力")
+        options = replace(self.model_options, thinking=level, thinking_budget=budget)
+        wire_options(self.model_spec, options)
+        self.model_options = options
+
     async def switch_model(self, name: str) -> None:
         """交互和 SDK 切换前先完成可能需要网络的授权，失败时不提交模型选择。"""
         if not self._running and self._resolve_model and self.credentials and name.strip() != self.model_name:
@@ -151,11 +170,19 @@ class AgentSession:
 
         selected = self._resolve_model(name, self.requires_images)
         budget = self._budget_for(selected)
+        options = self.model_options
+        if isinstance(selected, RegisteredModel):
+            try:
+                wire_options(selected.spec, options)
+            except ValueError:
+                options = replace(options, thinking=None, thinking_budget=None)
+                wire_options(selected.spec, options)
         # 先补写旧模型的消息，再保存新选择。写入失败时仍使用原适配器。
         self._save_pending_messages()
         if self._store is not None:
             self._store.append_model_change(name)
         self.model = selected
+        self.model_options = options
         self.model_name = name
         self.context_budget = budget
 
@@ -203,6 +230,8 @@ class AgentSession:
     def _activate_history(self, store: SessionStore, messages: list[dict], reason: str) -> None:
         """存储层写入成功后才替换上下文和保存位置。"""
         self._store = store
+        if reason == "fork":
+            self.usage_stats = store.restore_usage()
         self.messages = messages
         self._saved_count = len(messages)
         self._clear_queues()
@@ -235,6 +264,7 @@ class AgentSession:
         self.messages = self._initial_messages()
         # 系统提示由应用重建。新会话首次有消息时才创建文件。
         self._store = None
+        self.usage_stats = UsageStats()
         self._saved_count = len(self.messages)
         if self.extensions is not None:
             self.extensions.start_session("new")
@@ -271,6 +301,8 @@ class AgentSession:
                 message = message.copy()
                 message.pop("error_message", None)
                 message.pop("error_code", None)
+            if message["role"] == "assistant":
+                self._store.usage_snapshot = asdict(self.usage_stats)
             self._store.append_message(message)
             self._saved_count += 1
 
@@ -326,7 +358,8 @@ class AgentSession:
             on_event({"type": "auto_compaction_start", "tokens_before": plan.tokens_before})
         try:
             summary = await generate_summary(
-                plan, self.model, context_budget=budget, custom_instructions=custom_instructions,
+                plan, request_model(self.model, self.model_options, self.retry, self.usage_stats, on_event),
+                context_budget=budget, custom_instructions=custom_instructions,
             )
             if store.leaf_id != rows[-1]["id"]:
                 raise RuntimeError("摘要生成期间会话位置已变化")
@@ -335,6 +368,7 @@ class AgentSession:
                 estimate = estimate_context_tokens([*rebuilt, *pending], tool_definitions=self.tool_definitions)
                 if budget.exceeded(estimate.tokens):
                     raise ContextBudgetExceeded(estimate, budget, None)
+            store.usage_snapshot = asdict(self.usage_stats)
             node_id = store.append_compaction(summary, kept[0]["id"], plan.tokens_before)
             self.messages = rebuilt
             self._saved_count = len(rebuilt)
@@ -350,6 +384,7 @@ class AgentSession:
         images: list[dict[str, str]] | None = None,
         on_event: Callable[[dict], None] | None = None,
         stream_text: bool = True,
+        options: ModelOptions | dict | None = None,
     ) -> list[dict]:
         if self._running:
             raise RuntimeError("当前会话正在处理上一条输入，请使用 steer() 或 follow_up() 排队")
@@ -371,7 +406,7 @@ class AgentSession:
         self._running = True
         try:
             with event_scope(on_event, "agent") as end:
-                history = await self._prompt(text, images, on_event, stream_text)
+                history = await self._prompt(text, images, on_event, stream_text, self.model_options.merge(options))
                 if on_event is not None:
                     end.update(AgentResult.from_history(history).end_event())
                 return history
@@ -380,7 +415,7 @@ class AgentSession:
 
     async def _prompt(
         self, text: str, images: list[dict[str, str]] | None,
-        on_event: Callable[[dict], None] | None, stream_text: bool,
+        on_event: Callable[[dict], None] | None, stream_text: bool, options: ModelOptions,
     ) -> list[dict]:
         api = self.extensions
         mcp_command = is_mcp_command(text)
@@ -440,7 +475,7 @@ class AgentSession:
             self._save_pending_messages()
             history = await run_agent(
                 [*self.messages, *inputs],
-                self.model,
+                request_model(self.model, options, self.retry, self.usage_stats, on_event),
                 self.tools,
                 tool_execution=self.tool_execution,
                 tool_definitions=self.tool_definitions,

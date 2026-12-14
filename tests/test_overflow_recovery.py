@@ -150,7 +150,7 @@ class OverflowTests(unittest.IsolatedAsyncioTestCase):
                               (self.budget, build_model_error(ConnectionError("offline"))),
                               (self.budget, {**OVERFLOW, "content": answer("部分正文")["content"]})]:
             model = AsyncMock(return_value=error)
-            session = AgentSession(model, {}, initial_store=self.store, context_budget=budget)
+            session = AgentSession(model, {}, initial_store=self.store, context_budget=budget, retry={"max_retries": 0})
             self.assertEqual((await session.prompt("继续"))[-1], error)
             model.assert_awaited_once()
         model = AsyncMock(return_value=OVERFLOW)

@@ -48,6 +48,10 @@ def encode(spec: ModelSpec, messages: list[dict], tools: list[dict], stream: boo
 
 def _item(reply: Reply, index: int, item: dict, final: bool) -> None:
     kind = item.get("type")
+    if kind == "reasoning" and final:
+        for part, block in enumerate(item.get("summary") or []):
+            if block.get("type") == "summary_text" and block.get("text"):
+                reply.summaries[index, part] = block["text"]
     if kind == "function_call":
         reply.tool(index, item.get("call_id"), item.get("name"), item.get("arguments") or None)
     elif kind == "message" and final:
@@ -73,7 +77,13 @@ def _item(reply: Reply, index: int, item: dict, final: bool) -> None:
 def feed(reply: Reply, event: dict) -> None:
     kind = event.get("type")
     index = event.get("output_index", 0)
-    if kind in ("response.output_text.delta", "response.refusal.delta"):
+    if kind == "response.reasoning_summary_text.delta":
+        key = (index, event.get("summary_index", 0))
+        reply.summaries[key] = reply.summaries.get(key, "") + event["delta"]
+    elif kind in ("response.reasoning_summary_part.done", "response.reasoning_summary_text.done"):
+        if text := event.get("part", event).get("text"):
+            reply.summaries[index, event.get("summary_index", 0)] = text
+    elif kind in ("response.output_text.delta", "response.refusal.delta"):
         reply.text(index, event["delta"])
     elif kind in ("response.output_item.added", "response.output_item.done"):
         _item(reply, index, event["item"], kind.endswith(".done"))
@@ -90,7 +100,10 @@ def feed(reply: Reply, event: dict) -> None:
         for i, item in enumerate(data.get("output", [])):
             _item(reply, i, item, True)
         if usage := data.get("usage"):
-            reply.tokens(usage["input_tokens"], usage["output_tokens"], usage.get("total_tokens"))
+            reply.tokens(usage["input_tokens"], usage["output_tokens"], usage.get("total_tokens"),
+                         cache_read_tokens=(usage.get("input_tokens_details") or {}).get("cached_tokens"),
+                         reasoning_tokens=(usage.get("output_tokens_details") or {}).get("reasoning_tokens"),
+                         cost_usd=usage.get("cost_usd"))
         reason = data.get("status") or str(kind).split(".")[-1]
         if reason == "incomplete":
             reason = (data.get("incomplete_details") or {}).get("reason", reason)
