@@ -107,6 +107,7 @@ async def run_agent(
     context_budget: ContextBudget | None = None,
     compact_context: Callable[[list[dict], int], Awaitable[list[dict] | None]] | None = None,
     extensions: ExtensionAPI | None = None,
+    on_tool_batch_completed: Callable[[list[dict]], None] | None = None,
 ):
     history = copy.deepcopy(messages)
     definitions_by_name = {
@@ -171,6 +172,9 @@ async def run_agent(
             else:
                 raise ValueError(f"未知的工具执行方式：{tool_execution}")
             history.extend(results)
+            if on_tool_batch_completed is not None:
+                # 先交付已配对的整批消息。后续追加的引导输入不能进入本次快照。
+                on_tool_batch_completed(history.copy())
 
         # 记录已完成的边界，下一条尚未发送的排队消息不能作为历史保存。
         completed_count = len(history)

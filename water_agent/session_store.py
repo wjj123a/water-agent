@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import BinaryIO, Self
 from uuid import uuid4
 
-from water_agent.agent.messages import check_tool_pairs
+from water_agent.agent.messages import check_tool_pairs, pending_tool_calls
 
 
 def session_directory(cwd: Path, user_dir: Path, override: str | Path | None) -> Path:
@@ -288,10 +288,8 @@ class SessionStore:
         store = cls.open(path)
         if Path(store._header["cwd"]) != Path(cwd).resolve() or not store._entries:
             raise ValueError("所选会话已变化或不属于当前工作区，请重新选择")
-        try:
-            store._checked_target(store._leaf_id)
-        except ValueError as error:
-            raise ValueError(f"{path} {error}") from error
+        # 只有活动路径末尾缺少结果时可以恢复，历史中段仍须完整。
+        store._pending_tool_calls()
         return store
 
     @classmethod
@@ -338,6 +336,27 @@ class SessionStore:
     def get_messages(self) -> list[dict]:
         """返回活动路径中完整的原始消息，不合成摘要。"""
         return [deepcopy(row["message"]) for row in self._path_to(self._leaf_id) if row["type"] == "message"]
+
+    def _pending_tool_calls(self) -> list[dict]:
+        rows = self._path_to(self._leaf_id)
+        try:
+            return pending_tool_calls(row["message"] for row in rows if row["type"] == "message")
+        except ValueError as error:
+            raise ValueError(f"{self._path} 活动分支{error}") from error
+
+    def recovery_results(self) -> list[dict]:
+        """给中断的尾部生成可追溯的未知结果。读取本身不写盘，也不执行工具。"""
+        return [
+            {
+                "role": "tool_result",
+                "tool_call_id": call["id"],
+                "tool_name": call["name"],
+                "content": [{"type": "text", "text": "上次会话中断，工具执行结果未知。请先核实实际状态，不要自动重试。"}],
+                "is_error": True,
+                "is_synthetic": True,
+            }
+            for call in self._pending_tool_calls()
+        ]
 
     def _check_compaction(self, row: dict) -> None:
         summary = row.get("summary")

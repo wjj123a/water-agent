@@ -61,6 +61,8 @@ class AgentSession:
             self._store = initial_store
             self.messages.extend(build_session_context(initial_store.get_branch()).to_messages())
             self._saved_count = len(self.messages)
+            # 恢复提示在保存位置之后，继续写入时先补齐，打开后直接退出不会改动文件。
+            self.messages.extend(initial_store.recovery_results())
 
     def _user_message(self, text: str, images: list[dict[str, str]] | None = None) -> dict:
         if is_mcp_command(text):
@@ -203,6 +205,11 @@ class AgentSession:
         self._saved_count = len(self.messages)
         if self.extensions is not None:
             self.extensions.start_session("new")
+
+    def _commit_tool_batch(self, history: list[dict]) -> None:
+        """先保留已完成的批次，写盘失败时可按保存位置补写，无需重跑工具。"""
+        self.messages = history
+        self._save_pending_messages()
 
     def _save_pending_messages(self) -> None:
         """从第一条尚未成功写入的消息开始，写入失败时保留进度。"""
@@ -387,6 +394,7 @@ class AgentSession:
                 context_budget=budget,
                 compact_context=compact_context if self._store is not None or self._store_factory is not None else None,
                 extensions=api,
+                on_tool_batch_completed=self._commit_tool_batch,
             )
             self._save_pending_messages()
             if api is not None:

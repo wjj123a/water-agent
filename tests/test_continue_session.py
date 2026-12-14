@@ -156,15 +156,40 @@ class ContinueSessionTests(unittest.TestCase):
         self.assertIn("第 6 行", err)
         self.assertEqual(path.read_bytes(), before)
 
-    def test_unmatched_tool_calls_are_not_sent_to_model(self):
+    def test_continue_and_resume_fill_only_a_missing_tail_without_replaying_tools(self):
+        path = self.save("interrupted", read_history()[:2])
+        before = path.read_bytes()
+        code, _, err, requests = self.invoke("--continue", "--interactive", lines="/exit\n")
+        self.assertEqual((code, err, requests), (0, "", []))
+        self.assertEqual(path.read_bytes(), before)
+        with patch("water_agent.agent.loop.execute_tool_call") as execute:
+            code, _, _, requests = self.invoke("--resume", "继续", lines="1\n")
+            self.assertEqual(code, 0)
+            self.assertEqual([m["role"] for m in requests[0]], ["user", "assistant", "tool", "user"])
+            result = requests[0][2]
+            self.assertEqual(result["tool_call_id"], "read-1")
+            self.assertIn("执行结果未知", result["content"])
+            self.assertTrue(path.read_bytes().startswith(before))
+            code, _, err, requests = self.invoke("--continue", "再问")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual([m for m in requests[0] if m["role"] == "tool"], [result])
+            execute.assert_not_called()
+        saved = SessionStore.open(path).get_messages()
+        self.assertEqual(len(saved), 7)
+        self.assertTrue(saved[2]["is_error"])
+        self.assertTrue(saved[2]["is_synthetic"])
+
+    def test_unmatched_results_and_broken_middle_are_not_sent_to_model(self):
         history = read_history()
-        for i, broken in enumerate([history[:2], history[2:], [*history[:2], history[-1]]]):
+        for i, broken in enumerate([history[2:], [*history[:2], history[-1]], [*history[:3], history[2]]]):
             with self.subTest(i=i):
                 path = self.save(f"broken{i}", broken, mtime=100+i)
                 before = path.read_bytes()
                 code, _, err, requests = self.invoke("--continue", "继续")
                 self.assertEqual((code, requests), (1, []))
                 self.assertIn("工具", err)
+                self.assertIn("条消息", err)
+                self.assertIn(path.name, err)
                 self.assertEqual(path.read_bytes(), before)
 
     def test_parallel_results_can_arrive_in_reverse_order(self):

@@ -21,6 +21,35 @@ class ScriptedModel:
 
 
 class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_checkpoint_only_after_each_complete_batch_in_call_order(self):
+        user = {"role": "user", "content": [{"type": "text", "text": "读取"}]}
+
+        def batch(*ids):
+            return {"role": "assistant", "content": [
+                {"type": "tool_call", "id": i, "name": "read", "arguments": {"path": i}} for i in ids
+            ]}
+
+        for mode in ("sequential", "parallel"):
+            with self.subTest(mode=mode):
+                snapshots = []
+                model = ScriptedModel(batch("a", "b"), batch("c"), {"role": "assistant", "content": []})
+
+                async def read(path):
+                    if path == "b":
+                        raise ValueError("读失败")
+                    return [{"type": "text", "text": path}]
+
+                def checkpoint(history):
+                    self.assertEqual(len(model.requests), len(snapshots) + 1)
+                    snapshots.append(history)
+
+                history = await run_agent([user], model, {"read": read}, tool_execution=mode,
+                                          on_tool_batch_completed=checkpoint)
+                self.assertEqual(snapshots, [history[:4], history[:6]])
+                self.assertEqual([row["tool_call_id"] for row in snapshots[0][2:]], ["a", "b"])
+                self.assertTrue(snapshots[0][-1]["is_error"])
+                self.assertEqual(model.requests[1:], snapshots)
+
     async def test_stops_after_a_text_reply(self):
         user = {"role": "user", "content": [{"type": "text", "text": "Hello"}]}
         final = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}

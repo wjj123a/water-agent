@@ -161,8 +161,8 @@ class ResumeSessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             SessionStore.open_selected(item, cwd=self.cwd)
 
-    def test_broken_tool_pair_fails_only_if_selected(self):
-        broken = self.save("broken", read_history()[:2], mtime=200)
+    def test_broken_middle_tool_pair_fails_only_if_selected(self):
+        broken = self.save("broken", [*read_history()[:2], text("user", "继续")], mtime=200)
         good = self.save("good", read_history())
         before = broken.read_bytes()
         code, _, err = self.invoke("--resume", "继续", lines="1\n")
