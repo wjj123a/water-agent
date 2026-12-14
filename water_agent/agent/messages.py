@@ -38,6 +38,7 @@ class AssistantMessage(TypedDict):
     content: list[TextBlock | ToolCall]
     stop_reason: NotRequired[str | None]
     usage: NotRequired[dict]
+    usage_context: NotRequired[dict]
     error_message: NotRequired[str]
     error_code: NotRequired[str]
 

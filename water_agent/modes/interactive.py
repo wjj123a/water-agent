@@ -190,10 +190,29 @@ async def run_interactive(
                     session.steer(value)
             await submit(first)
 
+    navigating = False
+
+    async def switch_tree(target: str, number: int, summarize: bool, focus: str | None) -> None:
+        nonlocal navigating
+        navigating = True
+        try:
+            selected = await session.navigate_tree(target, summarize=summarize, custom_instructions=focus)
+            if selected is None:
+                notify("已保留当前分支。")
+            elif selected == target:
+                notify(f"当前节点为 {number}，下一条消息将从这里继续。")
+            else:
+                notify(f"已在节点 {number} 后保存分支摘要，下一条消息将从摘要继续。")
+        except Exception as error:
+            notify(f"切换失败：{error}", "error")
+        finally:
+            navigating = False
+
     # 重定向的普通文件是预录脚本，按行等待每次回答。终端和管道允许实时干预。
     scripted = read_line is input and _is_input_file()
     tree_rows: list[tuple[str, str]] = []
     tree_action = ""
+    tree_focus = None
     reading: asyncio.Task[str] | None = None
     running: asyncio.Task[None] | None = None
     try:
@@ -218,6 +237,9 @@ async def run_interactive(
             command = text.strip()
             if command == "/exit":
                 return
+            if navigating and command != "/cancel":
+                notify("分支正在切换，请等待完成或输入 /cancel。")
+                continue
             if tree_rows:
                 if command.lower() in ("", "q", "/cancel"):
                     tree_rows = []
@@ -231,18 +253,19 @@ async def run_interactive(
                     continue
                 target, _ = tree_rows[number - 1]
                 tree_rows = []
+                if tree_action != "/fork":
+                    summarize = tree_action == "/tree --summary"
+                    if summarize:
+                        notify("正在准备分支摘要，可输入 /cancel 取消。")
+                    running = asyncio.create_task(switch_tree(target, number, summarize, tree_focus))
+                    await asyncio.sleep(0)
+                    continue
                 try:
-                    if tree_action == "/fork":
-                        path = session.fork(target)
-                        message = f"已切换到独立会话 {path.name}，请继续提问。"
-                    else:
-                        session.branch(target)
-                        message = f"当前节点为 {number}，下一条消息将从这里继续。"
+                    path = session.fork(target)
                 except (ValueError, RuntimeError, OSError) as error:
-                    action = "复制" if tree_action == "/fork" else "切换"
-                    notify(f"{action}失败：{error}")
+                    notify(f"复制失败：{error}")
                 else:
-                    notify(message)
+                    notify(f"已切换到独立会话 {path.name}，请继续提问。")
                 continue
             if not command:
                 continue
@@ -325,7 +348,9 @@ async def run_interactive(
                 continue
 
             parts = command.split(maxsplit=1)
-            if command in ("/new", "/tree", "/fork") or parts[0] in ("/model", "/compact"):
+            tree_args = command.split(maxsplit=2)
+            summarize_tree = tree_args[:2] == ["/tree", "--summary"]
+            if summarize_tree or command in ("/new", "/tree", "/fork") or parts[0] in ("/model", "/compact"):
                 if command == "/model":
                     notify(f"当前模型：{session.model_name or '未指定'}")
                 elif running is not None:
@@ -338,8 +363,9 @@ async def run_interactive(
                     else:
                         running = asyncio.create_task(compact(keep, focus))
                         await asyncio.sleep(0)
-                elif command in ("/tree", "/fork"):
-                    tree_action = command
+                elif summarize_tree or command in ("/tree", "/fork"):
+                    tree_action = "/tree --summary" if summarize_tree else command
+                    tree_focus = tree_args[2] if summarize_tree and len(tree_args) == 3 else None
                     tree_rows = build_tree_rows(session.get_tree(), session.leaf_id)
                     if not tree_rows:
                         notify("当前会话没有已保存的节点。")

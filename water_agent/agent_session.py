@@ -7,11 +7,13 @@ from typing import Literal
 
 from water_agent.agent.events import event_scope
 from water_agent.agent.loop import run_agent
-from water_agent.agent.messages import has_images, is_failed_reply
+from water_agent.agent.messages import has_images, is_failed_reply, iter_replay
 from water_agent.agent.result import AgentResult
 from water_agent.compaction import (
     ContextBudget, ContextBudgetExceeded, estimate_context_tokens, generate_summary, prepare_compaction,
+    resolve_context_budget, generate_branch_summary,
 )
+from water_agent.context_files import collect_files
 from water_agent.prompt_templates import PromptTemplate
 from water_agent.extensions import ExtensionAPI
 from water_agent.mcp_context import McpContext, is_mcp_command
@@ -21,7 +23,7 @@ from water_agent.providers.options import ModelOptions, wire_options
 from water_agent.usage import UsageStats
 from water_agent.providers.model_registry import ModelSpec, RegisteredModel, require_image_input
 from water_agent.resources import expand_user_input
-from water_agent.session_store import SessionContext, SessionStore, build_session_context
+from water_agent.session_store import SessionContext, SessionStore, build_session_context, branch_summary_message
 from water_agent.skills import Skill, format_skills_for_prompt
 
 
@@ -126,17 +128,11 @@ class AgentSession:
     def model_spec(self) -> ModelSpec | None:
         return self.model.spec if isinstance(self.model, RegisteredModel) else None
 
-    def _budget_for(self, model: Callable) -> ContextBudget | None:
+    def _budget_for(self, model: Callable, options: ModelOptions | None = None) -> ContextBudget | None:
         """每次从原始设置计算，切回大窗口时不会沿用小窗口的限制。"""
-        budget = self._budget_override
-        window = model.spec.context_window if isinstance(model, RegisteredModel) else None
-        if window is None:
-            return budget
-        if budget is None:
-            return ContextBudget(window, auto_compact=self._auto_compact)
-        if budget.context_window > window:
-            return replace(budget, context_window=window)
-        return budget
+        spec = model.spec if isinstance(model, RegisteredModel) else None
+        return resolve_context_budget(spec, options or self.model_options, self._budget_override,
+                                      auto_compact=self._auto_compact)
 
     def set_thinking(self, level: str, budget: int | None = None) -> None:
         if self._running:
@@ -238,14 +234,69 @@ class AgentSession:
         if self.extensions is not None:
             self.extensions.start_session(reason)
 
+    def _tree_plan(self, store: SessionStore, target: str, summarize: bool) -> tuple[list[dict], dict]:
+        ancestor, entries = store.departing_entries(target)
+        # 压缩节点可能包含共同祖先以前的资料。只取离开路径的原始消息。
+        raw = (entry["message"] for entry in entries if entry["type"] == "message")
+        departed = [message for _, message in iter_replay(raw)]
+        decision = self.extensions.context_decision({
+            "type": "session_before_tree", "from_id": store.leaf_id, "target_id": target,
+            "common_ancestor_id": ancestor, "entries": entries, "summarize": summarize,
+        }) if self.extensions else {}
+        return departed, decision
+
+    def _commit_tree(self, store: SessionStore, target: str, messages: list[dict],
+                     departed: list[dict], summary: str | None) -> str | None:
+        if summary and departed:
+            files = collect_files(departed)
+            messages.append(branch_summary_message(summary, files))
+            if self.context_budget:
+                estimate = estimate_context_tokens(messages, tool_definitions=self.tool_definitions, model=self.model_spec)
+                if self.context_budget.exceeded(estimate.tokens):
+                    raise ContextBudgetExceeded(estimate, self.context_budget, None)
+            store.append_branch_summary(target, summary, files, self.usage_stats)
+        else:
+            store.branch(target)
+        self._activate_history(store, messages, "branch")
+        return store.leaf_id
+
     def branch(self, entry_id: str) -> None:
-        """在两轮提问之间切换到指定消息，下一轮从该节点续写。"""
+        """直接切换的同步入口。需要模型生成摘要时使用 navigate_tree。"""
         store = self._prepare_navigation(entry_id)
         if entry_id == store.leaf_id:
             return
+        departed, decision = self._tree_plan(store, entry_id, False)
+        if decision.get("cancel"):
+            return
+        if decision.get("summarize") or decision.get("instructions"):
+            raise ValueError("扩展要求生成分支摘要，请使用异步 navigate_tree")
         messages = self._messages_for_path(store.get_branch(entry_id))
-        store.branch(entry_id)
-        self._activate_history(store, messages, "branch")
+        self._commit_tree(store, entry_id, messages, departed, decision.get("summary"))
+
+    async def navigate_tree(self, entry_id: str, *, summarize: bool = False,
+                            custom_instructions: str | None = None) -> str | None:
+        store = self._prepare_navigation(entry_id)
+        source = store.leaf_id
+        if entry_id == source:
+            return None
+        self._running = True
+        try:
+            departed, decision = self._tree_plan(store, entry_id, summarize)
+            if decision.get("cancel"):
+                return None
+            messages = self._messages_for_path(store.get_branch(entry_id))
+            summary = decision.get("summary")
+            if departed and not summary and decision.get("summarize", summarize or "instructions" in decision):
+                summary = await generate_branch_summary(
+                    departed, request_model(self.model, self.model_options, self.retry, self.usage_stats, None),
+                    context_budget=self.context_budget,
+                    custom_instructions=decision.get("instructions", custom_instructions),
+                )
+            if store.leaf_id != source:
+                raise RuntimeError("生成分支摘要期间会话位置已变化")
+            return self._commit_tree(store, entry_id, messages, departed, summary)
+        finally:
+            self._running = False
 
     def fork(self, entry_id: str) -> Path:
         """复制到目标消息之前，切换到独立会话并返回新文件路径。"""
@@ -326,6 +377,7 @@ class AgentSession:
     async def _compact_saved(
         self, keep_recent_tokens: int, *, custom_instructions: str | None = None,
         pending: list[dict] | None = None, on_event: Callable[[dict], None] | None = None,
+        request_budget: ContextBudget | None = None,
     ) -> str | None:
         """仅压缩已落盘部分。自动模式下 pending 为尚未发送的输入，可能为空列表。"""
         store = self._store
@@ -340,13 +392,24 @@ class AgentSession:
         messages.extend(entry["message"] for entry in entries)
         plan = prepare_compaction(
             messages, keep_recent_tokens=keep_recent_tokens,
-            previous_summary=context.summary, tool_definitions=self.tool_definitions,
+            previous_summary=context.summary, tool_definitions=self.tool_definitions, model=self.model_spec,
         )
         if plan is None:
             return None
 
+        if context.summary is not None:
+            # 连续压缩时，估算需要包含上一次摘要的提示文本及文件清单。
+            projected = [*plan.system_messages, *context.to_messages()]
+            estimate = estimate_context_tokens(projected, tool_definitions=self.tool_definitions, model=self.model_spec)
+            plan = replace(plan, tokens_before=estimate.tokens)
+
         kept = entries[-len(plan.kept_messages):]
-        budget = self.context_budget
+        removed = entries[:-len(kept)]
+        previous_files = [row["files"] for row in removed if "files" in row]
+        if context.files:
+            previous_files.append(context.files)
+        files = collect_files([row["message"] for row in removed], previous_files)
+        budget = request_budget or self.context_budget
         if pending is not None and budget is not None:
             # 即使无摘要也放不下时，跳过无效的模型调用。
             minimum = estimate_context_tokens([*plan.system_messages, *pending], tool_definitions=self.tool_definitions)
@@ -357,22 +420,35 @@ class AgentSession:
         if on_event is not None:
             on_event({"type": "auto_compaction_start", "tokens_before": plan.tokens_before})
         try:
-            summary = await generate_summary(
+            decision = self.extensions.context_decision({
+                "type": "session_before_compact", "plan": asdict(plan), "files": files,
+                "first_kept_entry_id": kept[0]["id"], "automatic": pending is not None,
+                "instructions": custom_instructions,
+            }) if self.extensions else {}
+            if decision.get("cancel"):
+                return None
+            summary = decision.get("summary") or await generate_summary(
                 plan, request_model(self.model, self.model_options, self.retry, self.usage_stats, on_event),
-                context_budget=budget, custom_instructions=custom_instructions,
+                context_budget=self.context_budget, custom_instructions=decision.get("instructions", custom_instructions),
             )
             if store.leaf_id != rows[-1]["id"]:
                 raise RuntimeError("摘要生成期间会话位置已变化")
-            rebuilt = plan.system_messages + SessionContext.after_compaction(summary, kept).to_messages()
-            if pending is not None and budget is not None:
-                estimate = estimate_context_tokens([*rebuilt, *pending], tool_definitions=self.tool_definitions)
+            rebuilt = plan.system_messages + SessionContext.after_compaction(summary, kept, files).to_messages()
+            if budget is not None:
+                estimate = estimate_context_tokens([*rebuilt, *(pending or [])], tool_definitions=self.tool_definitions,
+                                                   model=self.model_spec)
                 if budget.exceeded(estimate.tokens):
                     raise ContextBudgetExceeded(estimate, budget, None)
-            store.usage_snapshot = asdict(self.usage_stats)
-            node_id = store.append_compaction(summary, kept[0]["id"], plan.tokens_before)
+            node_id = store.append_compaction(summary, kept[0]["id"], plan.tokens_before,
+                                              files=files, usage=self.usage_stats)
             self.messages = rebuilt
             self._saved_count = len(rebuilt)
             return node_id
+        except Exception as error:
+            if self.extensions:
+                self.extensions.emit({"type": "session_compact_failed", "error_type": type(error).__name__,
+                                      "automatic": pending is not None, "leaf_id": store.leaf_id})
+            raise
         finally:
             if on_event is not None:
                 on_event({"type": "auto_compaction_end", "node_id": node_id})
@@ -456,6 +532,8 @@ class AgentSession:
                                          "stop_reason": "stop"}]
 
         budget = self.context_budget
+        if options.max_output_tokens != self.model_options.max_output_tokens:
+            budget = self._budget_for(self.model, options)
 
         async def compact_context(history: list[dict], completed_count: int) -> list[dict] | None:
             if budget is None:
@@ -465,7 +543,8 @@ class AgentSession:
             if completed_count:
                 self.messages = history[:completed_count]
                 self._save_pending_messages()
-            node_id = await self._compact_saved(budget.auto_keep_tokens, pending=pending, on_event=on_event)
+            node_id = await self._compact_saved(budget.auto_keep_tokens, pending=pending, on_event=on_event,
+                                                request_budget=budget)
             return [*self.messages, *pending] if node_id is not None else None
 
         try:
@@ -484,6 +563,7 @@ class AgentSession:
                 get_steering_message=self._take_steering,
                 get_follow_up_message=self._take_follow_up,
                 context_budget=budget,
+                model_spec=self.model_spec,
                 compact_context=compact_context if self._store is not None or self._store_factory is not None else None,
                 extensions=api,
                 on_tool_batch_completed=self._commit_tool_batch,

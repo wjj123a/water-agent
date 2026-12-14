@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--interactive", action="store_true",
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
              "/model 查看或切换模型，/tree 查看并切换分支，/fork 复制所选节点之前的历史，"
+             "/tree --summary [重点] 在切换时概括离开分支的工作，"
              "/thinking [等级] [预算] 设置推理，/usage 查看用量和费用，"
              "/compact [--keep N] [摘要重点] 手动压缩，默认保留约 20000 个 token，"
              "/skills 查看技能，/skill:名称 [请求] 加载技能，/prompts 查看提示词模板，"

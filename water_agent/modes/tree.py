@@ -38,6 +38,8 @@ def build_tree_rows(tree: list[dict], leaf_id: str | None) -> list[tuple[str, st
         marker = " ← 当前" if entry["id"] == leaf_id else ""
         if entry.get("type") == "compaction":
             label = f"压缩摘要（压缩前 {entry['tokens_before']} tokens）"
+        elif entry.get("type") == "branch_summary":
+            label = "分支摘要"
         else:
             label = _summary(entry["message"])
         rows.append((entry["id"], f"{prefix}{connector}{label}{marker}"))

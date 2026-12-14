@@ -97,6 +97,34 @@ class ExtensionAPI:
             except Exception as error:
                 print(f"扩展监听 {event['type']} 失败（{type(error).__name__}）", file=sys.stderr)
 
+    def context_decision(self, event: dict) -> dict:
+        """按注册顺序读取决策。每个钩子只获得副本，第一个明确决定生效。"""
+        kind = event["type"]
+        allowed = {"cancel", "summary", "instructions"}
+        if kind == "session_before_tree":
+            allowed.add("summarize")
+        for handler in tuple(self._handlers.get(kind, {}).values()):
+            try:
+                result = handler(deepcopy(event))
+            except Exception as error:
+                raise RuntimeError(f"扩展 {kind} 执行失败（{type(error).__name__}）") from error
+            if result is None:
+                continue
+            if inspect.iscoroutine(result):
+                result.close()
+            if not isinstance(result, dict) or len(result) != 1 or not allowed.issuperset(result):
+                raise ValueError(f"扩展 {kind} 返回了无效的决策")
+            key, value = next(iter(result.items()))
+            if key in ("cancel", "summarize"):
+                if type(value) is not bool:
+                    raise ValueError(f"扩展 {kind} 的 {key} 必须为布尔值")
+                if key == "cancel" and not value:
+                    continue
+            elif not isinstance(value, str) or not value.strip():
+                raise ValueError(f"扩展 {kind} 的 {key} 必须为非空文本")
+            return result.copy()
+        return {}
+
     def start_session(self, reason: str) -> None:
         self.end_session(reason)
         self._session = ExitStack()

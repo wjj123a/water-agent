@@ -3,10 +3,37 @@
 import json
 import re
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from typing import Protocol
 
 from water_agent.agent.messages import check_tool_pairs
+from water_agent.providers.model_registry import ModelSpec
+from water_agent.providers.options import ModelOptions
+
+
+@dataclass(frozen=True)
+class UsageContext:
+    provider: str
+    model_id: str
+    api: str
+    tools_hash: str
+    system_hash: str
+
+
+def build_usage_context(model: ModelSpec, tools: list[dict] | None, messages: list[dict]) -> UsageContext:
+    def digest(value: list[dict]) -> str:
+        data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return sha256(data.encode("utf-8")).hexdigest()
+
+    system = [m for m in messages if m["role"] == "system"]
+    return UsageContext(model.provider, model.model_id, model.api, digest(tools or []), digest(system))
+
+
+def is_usage_valid(message: dict, current: UsageContext | None) -> bool:
+    return (message.get("role") == "assistant" and message.get("stop_reason") not in ("error", "aborted")
+            and calculate_context_tokens(message.get("usage")) > 0
+            and (current is None or message.get("usage_context") == asdict(current)))
 
 
 @dataclass(frozen=True)
@@ -73,6 +100,19 @@ class ContextBudget:
         if type(tokens) is not int or tokens < 0:
             raise ValueError("上下文用量必须为非负整数")
         return tokens > self.available
+
+
+def resolve_context_budget(
+    model: ModelSpec | None, options: ModelOptions, configured: ContextBudget | None, *, auto_compact: bool = True,
+) -> ContextBudget | None:
+    """模型最大输出能力仅作上限，显式请求的输出长度才占用输入预算。"""
+    window = model.context_window if model else None
+    if configured is None:
+        if window is None:
+            return None
+        configured = ContextBudget(window, auto_compact=auto_compact)
+    return replace(configured, context_window=min(configured.context_window, window or configured.context_window),
+                   reserve_tokens=max(configured.reserve_tokens, options.max_output_tokens or 0))
 
 
 class ContextBudgetExceeded(ValueError):
@@ -177,16 +217,16 @@ def _estimate_tool_tokens(tool_definitions: list[dict] | None) -> int:
 
 
 def estimate_context_tokens(
-    messages: list[dict], *, tool_definitions: list[dict] | None = None,
+    messages: list[dict], *, tool_definitions: list[dict] | None = None, model: ModelSpec | None = None,
 ) -> ContextUsageEstimate:
     """倒序扫描，找到最近一次可信用量就停止，避免重复累计之前的请求。"""
+    current = build_usage_context(model, tool_definitions, messages) if model else None
     trailing = 0
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
-        if message["role"] == "assistant" and message.get("stop_reason") not in ("error", "aborted"):
+        if is_usage_valid(message, current):
             reported = calculate_context_tokens(message.get("usage"))
-            if reported > 0:
-                return ContextUsageEstimate(reported + trailing, reported, trailing, index)
+            return ContextUsageEstimate(reported + trailing, reported, trailing, index)
         trailing += estimate_tokens(message)
     # 没有历史用量时单独计入工具声明。最近的实际用量通常已包含当时的声明。
     trailing += _estimate_tool_tokens(tool_definitions)
@@ -199,6 +239,7 @@ def prepare_compaction(
     keep_recent_tokens: int,
     previous_summary: str | None = None,
     tool_definitions: list[dict] | None = None,
+    model: ModelSpec | None = None,
 ) -> CompactionPreparation | None:
     """准备当前分支的压缩数据。再次压缩时，旧摘要单独传入，消息从上次保留处开始。"""
     if previous_summary is not None and (not isinstance(previous_summary, str) or not previous_summary.strip()):
@@ -214,7 +255,7 @@ def prepare_compaction(
     history_end = cut.turn_start_index if cut.turn_start_index is not None else kept
 
     if previous_summary is None:
-        tokens_before = estimate_context_tokens(messages, tool_definitions=tool_definitions).tokens
+        tokens_before = estimate_context_tokens(messages, tool_definitions=tool_definitions, model=model).tokens
     else:
         # 保留消息的 usage 可能来自压缩前的长上下文，按当前可见内容重新估算。
         tokens_before = sum(estimate_tokens(message) for message in messages)
@@ -350,28 +391,45 @@ def _summary_text(reply: dict, sections: tuple[str, ...]) -> str:
     return text
 
 
+async def _summarize(
+    model: SummaryModel, messages: list[dict], sections: tuple[str, ...], previous: str | None,
+    custom_instructions: str | None, context_budget: ContextBudget | None,
+) -> str:
+    request = _summary_request(messages, sections, previous, custom_instructions)
+    if context_budget is not None:
+        estimate = estimate_context_tokens(request)
+        if context_budget.exceeded(estimate.tokens):
+            raise ContextBudgetExceeded(estimate, context_budget, None)
+    try:
+        reply = await model(request, allow_tools=False)
+    except Exception as error:
+        raise SummaryError("摘要模型请求失败") from error
+    return _summary_text(reply, sections)
+
+
+async def generate_branch_summary(
+    messages: list[dict], model: SummaryModel, *, context_budget: ContextBudget | None = None,
+    custom_instructions: str | None = None,
+) -> str:
+    focus = "仅概括本次离开分支的工作、文件和待办，区分已完成和未完成的操作。"
+    if custom_instructions:
+        focus += "\n" + custom_instructions
+    return await _summarize(model, messages, _HISTORY_SECTIONS, None, focus, context_budget)
+
+
 async def generate_summary(
     plan: CompactionPreparation, model: SummaryModel, *, context_budget: ContextBudget | None = None,
     custom_instructions: str | None = None,
 ) -> str:
     """独立生成历史和本轮前半段的摘要，全部成功后返回，保留原始会话。"""
-    async def summarize(messages: list[dict], sections: tuple[str, ...], previous: str | None = None) -> str:
-        request = _summary_request(messages, sections, previous, custom_instructions)
-        if context_budget is not None:
-            estimate = estimate_context_tokens(request)
-            if context_budget.exceeded(estimate.tokens):
-                raise ContextBudgetExceeded(estimate, context_budget, None)
-        try:
-            reply = await model(request, allow_tools=False)
-        except Exception as error:
-            raise SummaryError("摘要模型请求失败") from error
-        return _summary_text(reply, sections)
 
     history = plan.previous_summary
     if plan.messages_to_summarize:
-        history = await summarize(plan.messages_to_summarize, _HISTORY_SECTIONS, history)
+        history = await _summarize(model, plan.messages_to_summarize, _HISTORY_SECTIONS, history,
+                                   custom_instructions, context_budget)
     if plan.turn_prefix_messages:
-        prefix = await summarize(plan.turn_prefix_messages, _TURN_SECTIONS)
+        prefix = await _summarize(model, plan.turn_prefix_messages, _TURN_SECTIONS, None,
+                                  custom_instructions, context_budget)
         return f"{history}\n\n---\n\n{prefix}" if history else prefix
     if not history:
         raise SummaryError("没有可供摘要的消息")

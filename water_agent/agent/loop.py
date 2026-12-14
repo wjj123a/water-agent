@@ -1,13 +1,17 @@
 import asyncio
 import copy
 from collections.abc import Awaitable, Callable
+from dataclasses import asdict
 
 from water_agent.agent.events import event_scope, notify_observer
 from water_agent.agent.messages import (
     interrupted_tool_result, replay_history, validate_message, validate_text_result,
 )
 from water_agent.agent.result import AgentResult
-from water_agent.compaction import ContextBudget, ContextBudgetExceeded, estimate_context_tokens, is_context_overflow
+from water_agent.compaction import (
+    ContextBudget, ContextBudgetExceeded, build_usage_context, estimate_context_tokens, is_context_overflow,
+)
+from water_agent.providers.model_registry import ModelSpec
 from water_agent.extensions import ExtensionAPI
 from water_agent.tools.file_mutation import MutationSkipped
 from water_agent.tools.progress import tool_progress
@@ -172,6 +176,7 @@ async def run_agent(
     get_steering_message: Callable[[], dict | None] | None = None,
     get_follow_up_message: Callable[[], dict | None] | None = None,
     context_budget: ContextBudget | None = None,
+    model_spec: ModelSpec | None = None,
     compact_context: Callable[[list[dict], int], Awaitable[list[dict] | None]] | None = None,
     extensions: ExtensionAPI | None = None,
     on_tool_batch_completed: Callable[[list[dict]], None] | None = None,
@@ -199,7 +204,7 @@ async def run_agent(
                 on_event({"type": "context_overflow"})
             rebuilt = await compact_context(history, completed_count)
             if rebuilt is not None:
-                estimate = estimate_context_tokens(rebuilt, tool_definitions=tool_definitions)
+                estimate = estimate_context_tokens(rebuilt, tool_definitions=tool_definitions, model=model_spec)
                 if context_budget.exceeded(estimate.tokens):
                     raise ContextBudgetExceeded(estimate, context_budget, None)
             return rebuilt
@@ -213,7 +218,7 @@ async def run_agent(
             # 每次请求都检查，包括工具回填和排队输入之后的请求。
             can_compact = context_budget is not None and context_budget.auto_compact and compact_context is not None
             if context_budget is not None:
-                estimate = estimate_context_tokens(history, tool_definitions=tool_definitions)
+                estimate = estimate_context_tokens(history, tool_definitions=tool_definitions, model=model_spec)
                 if context_budget.exceeded(estimate.tokens) and can_compact and compact_context is not None:
                     # 每次待发请求最多尝试一次。原地续跑，避免重新执行前面的工具。
                     rebuilt = await compact_context(history, completed_count)
@@ -221,7 +226,7 @@ async def run_agent(
                     if rebuilt is not None:
                         history = rebuilt
                         completed_count = 0  # 重建时已由会话层保存完整步骤
-                        estimate = estimate_context_tokens(history, tool_definitions=tool_definitions)
+                        estimate = estimate_context_tokens(history, tool_definitions=tool_definitions, model=model_spec)
                 if context_budget.exceeded(estimate.tokens):
                     completed = history[:completed_count] if completed_count else None
                     raise ContextBudgetExceeded(estimate, context_budget, completed)
@@ -232,6 +237,9 @@ async def run_agent(
                     model, history, on_event, stream_text=stream_text, turn=turn,
                     recover_overflow=recover_overflow if can_compact else None,
                 )
+                if model_spec and reply.get("usage") and reason not in ("error", "aborted"):
+                    source = build_usage_context(model_spec, tool_definitions, history)
+                    reply = {**reply, "usage_context": asdict(source)}
                 history.append(reply)
                 turn_end["stop_reason"] = reason
                 if reason in ("error", "aborted"):

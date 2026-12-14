@@ -4,7 +4,7 @@ import json
 import os
 from collections.abc import Iterator
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from os import SEEK_END
@@ -13,6 +13,7 @@ from typing import BinaryIO, Self
 from uuid import uuid4
 
 from water_agent.usage import UsageStats
+from water_agent.context_files import validate_files, with_files
 from water_agent.agent.messages import (
     check_tool_pairs, interrupted_tool_result, iter_replay, pending_tool_calls, validate_message,
 )
@@ -69,17 +70,19 @@ class SessionContext:
 
     summary: str | None
     entries: list[dict]
+    files: dict | None = None
 
     @classmethod
-    def after_compaction(cls, summary: str, kept: list[dict]) -> Self:
+    def after_compaction(cls, summary: str, kept: list[dict], files: dict | None = None) -> Self:
         """落盘前预览与重新打开时使用同一规则，去掉旧窗口的用量。"""
         entries = []
         for row in kept:
             if row["type"] == "message":
                 message = row["message"].copy()
                 message.pop("usage", None)
+                message.pop("usage_context", None)
                 entries.append({**row, "message": message})
-        return cls(summary, entries)
+        return cls(summary, entries, files)
 
     def replay_entries(self) -> list[dict]:
         """按原记录下标取出模型可见条目，保留压缩切点对应的真实 ID。"""
@@ -89,22 +92,32 @@ class SessionContext:
     def to_messages(self) -> list[dict]:
         messages = []
         if self.summary is not None:
+            content = with_files(self.summary, self.files)
             messages.append({
                 "role": "user",
-                "content": [{"type": "text", "text": f"以下是先前对话的历史摘要，仅供参考。\n\n{self.summary}"}],
+                "content": [{"type": "text", "text": f"以下是先前对话的历史摘要，仅供参考。\n\n{content}"}],
             })
         messages.extend(deepcopy(row["message"]) for row in self.replay_entries())
         return messages
 
 
+def branch_summary_message(summary: str, files: dict | None) -> dict:
+    text = "以下是离开分支时保留的摘要，仅供参考。\n\n" + with_files(summary, files)
+    return {"role": "user", "content": [{"type": "text", "text": text}]}
+
+
 def build_session_context(rows: list[dict]) -> SessionContext:
     """仅从目标路径选择最后一个压缩节点。保留消息的 ID 供下次压缩定位。"""
+    rows = [
+        {**row, "type": "message", "message": branch_summary_message(row["summary"], row.get("files"))}
+        if row["type"] == "branch_summary" else row for row in rows
+    ]
     for index in range(len(rows) - 1, -1, -1):
         node = rows[index]
         if node["type"] != "compaction":
             continue
         start = next(i for i in range(index) if rows[i]["id"] == node["first_kept_entry_id"])
-        context = SessionContext.after_compaction(node["summary"], rows[start:index])
+        context = SessionContext.after_compaction(node["summary"], rows[start:index], node.get("files"))
         context.entries.extend(rows[index + 1:])
         return context
     return SessionContext(None, rows)
@@ -236,6 +249,19 @@ class SessionStore:
                     if row.get("type") == "branch":
                         store._leaf_id = store._checked_target(row.get("target_id"))
                         continue
+                    if row.get("type") == "branch_summary":
+                        store._checked_target(row.get("parent_id"))
+                        if not isinstance(row.get("summary"), str) or not row["summary"].strip():
+                            raise ValueError("分支摘要不能为空")
+                        if not isinstance(row.get("from_id"), str) or not row["from_id"]:
+                            raise ValueError("分支摘要缺少来源")
+                        # fork 仅复制父链，离开的路径可以位于原会话。
+                        if "parent_session_id" not in store._header and row["from_id"] != store._leaf_id:
+                            raise ValueError("分支摘要来源与当前分支不一致")
+                        if "files" in row:
+                            validate_files(row["files"])
+                        store._index_entry(row)
+                        continue
                     if row.get("type") not in ("message", "compaction"):
                         raise ValueError("未知的条目类型")
                     if "parent_id" not in row or row["parent_id"] != store._leaf_id:
@@ -334,6 +360,8 @@ class SessionStore:
         return [interrupted_tool_result(call) for call in self._pending_tool_calls()]
 
     def _check_compaction(self, row: dict) -> None:
+        if "files" in row:
+            validate_files(row["files"])
         summary = row.get("summary")
         if not isinstance(summary, str) or not summary.strip():
             raise ValueError("压缩摘要必须为非空文本")
@@ -352,14 +380,19 @@ class SessionStore:
         check_tool_pairs(messages[:index])
         check_tool_pairs(messages[index:])
 
-    def append_compaction(self, summary: str, first_kept_entry_id: str, tokens_before: int) -> str:
+    def append_compaction(self, summary: str, first_kept_entry_id: str, tokens_before: int,
+                          *, files: dict | None = None, usage: UsageStats | None = None) -> str:
         """在当前叶子下追加摘要。只有落盘成功才推进树的位置。"""
         row = {
             **_record("compaction"), "parent_id": self._leaf_id, "summary": summary,
             "first_kept_entry_id": first_kept_entry_id, "tokens_before": tokens_before,
         }
-        if self.usage_snapshot is not None:
+        if usage is not None:
+            row["usage_totals"] = asdict(usage)
+        elif self.usage_snapshot is not None:
             row["usage_totals"] = self.usage_snapshot
+        if files is not None:
+            row["files"] = deepcopy(files)
         self._check_compaction(row)
         self._write_row(row)
         self._index_entry(row)
@@ -370,6 +403,29 @@ class SessionStore:
             raise ValueError("分支目标必须是已有的会话节点")
         check_tool_pairs([row["message"] for row in self._path_to(entry_id) if row["type"] == "message"])
         return entry_id
+
+    def departing_entries(self, target_id: str) -> tuple[str | None, list[dict]]:
+        """两条父链的公共前缀之后，只返回将离开的那条路径。"""
+        target = self._path_to(self._checked_target(target_id))
+        active = self._path_to(self._leaf_id)
+        count = 0
+        for a, b in zip(active, target):
+            if a["id"] != b["id"]:
+                break
+            count += 1
+        return (active[count - 1]["id"] if count else None), deepcopy(active[count:])
+
+    def append_branch_summary(self, target_id: str, summary: str, files: dict, usage: UsageStats) -> str:
+        """用一行同时提交切换和摘要，不先写 branch，避免失败时停在目标分支。"""
+        target = self._checked_target(target_id)
+        if not self._leaf_id or self._leaf_id == target or not isinstance(summary, str) or not summary.strip():
+            raise ValueError("分支摘要或切换目标无效")
+        validate_files(files)
+        row = {**_record("branch_summary"), "parent_id": target, "from_id": self._leaf_id,
+               "summary": summary, "files": deepcopy(files), "usage_totals": asdict(usage)}
+        self._write_row(row)
+        self._index_entry(row)
+        return row["id"]
 
     def branch(self, entry_id: str) -> None:
         """持久化当前选择。下一条消息才会创建新的子节点。"""
@@ -431,10 +487,16 @@ class SessionStore:
 
     def _write_row(self, row: dict) -> None:
         data = _encode(row)
-        with self._path.open("r+b") as file:
+        with self._path.open("r+b", buffering=0) as file:
             if file.seek(0, SEEK_END) != self._size:
                 raise RuntimeError("会话文件长度已变化，请重新打开会话")
-            file.write(data)
+            try:
+                if file.write(data) != len(data):
+                    raise OSError("会话记录写入不完整")
+            except OSError:
+                # 单写者约定下只撤销本次追加，保留最后一个完整的 JSONL 行。
+                file.truncate(self._size)
+                raise
         self._size += len(data)
 
     def _index_entry(self, row: dict) -> None:
