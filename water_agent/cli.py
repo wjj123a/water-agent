@@ -17,7 +17,7 @@ from water_agent.modes.streaming import write_stdout
 from water_agent.packages import discover_packages, package_specs
 from water_agent.prompt_templates import discover_prompt_templates
 from water_agent.startup import SessionFiles, load_startup
-from water_agent.providers.openai_client import AGNES_TEST_MODEL
+from water_agent.providers.openai_client import AGNES_CHAT_MODELS, AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
     build_system_prompt,
     expand_user_input,
@@ -104,6 +104,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--print", "-p", dest="print_mode", action="store_true",
         help="运行一条任务，打印回答后退出。未提供提示词时可从标准输入读取。",
     )
+    parser.add_argument("--gui", action="store_true", help="打开桌面窗口，支持 --agnes、--cwd 和 --continue")
     parser.add_argument("--no-tui", action="store_true", help="交互时使用普通行编辑器，关闭富文本界面")
     parser.add_argument("--mode", choices=("text", "json", "rpc"), help="默认 text，json 输出事件，rpc 持续收发 JSONL 命令和事件")
     parser.add_argument(
@@ -233,6 +234,11 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         const=[],
     )
     args = parser.parse_intermixed_args(argv)
+    if args.gui:
+        if (args.interactive or args.no_tui or args.mode or args.print_mode or args.prompt is not None
+                or args.attachments or args.resume):
+            parser.error("--gui 独立运行，请在桌面窗口内选择历史会话、输入问题和添加附件")
+        args.interactive = True
     context_budget = None
     if args.context_window is not None:
         try:
@@ -293,7 +299,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             if selected is None:
                 return 0
         initial_store = files.restore(selected, args.continue_recent)
-        interactive_tty = (args.interactive and sys.stdin.isatty() and sys.stdout.isatty()
+        interactive_tty = (args.interactive and not args.gui and sys.stdin.isatty() and sys.stdout.isatty()
                            and os.environ.get("TERM") != "dumb")
         trusted = choose_trust(cwd, user_dir, args.trust_override, interactive_tty)
         cli = {
@@ -310,16 +316,18 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
             client_factory = AsyncOpenAI
 
-        def prepare(trusted: bool, overrides: dict) -> Resources:
+        def prepare(trusted: bool, overrides: dict, *, cwd: Path = cwd, files: SessionFiles = files,
+                    initial_store: SessionStore | None = initial_store, original: bool = True) -> Resources:
             startup = load_startup(cwd, user_dir, model=args.model, agnes=args.agnes, base_url=args.base_url,
                                    overrides=merge_settings(cli, {}, overrides), project_trusted=trusted)
             settings, models, model_inputs = startup.settings, startup.models, startup.inputs
-            mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if args.mcp_config else None
+            # 命令行指定的项目资源只属于启动目录，不在新工作区重新解析相对路径。
+            mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if original and args.mcp_config else None
             base, append = load_system_prompt_files(
                 cwd, user_dir,
                 project_trusted=trusted,
-                system_prompt=args.system_prompt,
-                append_system_prompt=args.append_system_prompt,
+                system_prompt=args.system_prompt if original else None,
+                append_system_prompt=args.append_system_prompt if original else None,
             )
             context_files = [] if args.no_context_files else load_project_context_files(cwd, user_dir)
             system_prompt = build_system_prompt(base, append, context_files)
@@ -327,9 +335,21 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             warnings: list[str] = []
             warn = warnings.append
 
-            specs = settings.get("packages", []) + package_specs(args.package or [], cwd)
+            specs = settings.get("packages", []) + (package_specs(args.package or [], cwd) if original else [])
             packages = discover_packages([] if args.no_packages else specs, warn)
-            extensions = [*packages.extensions, *(args.extension or [])]
+            extensions = [*packages.extensions, *((args.extension or []) if original else [])]
+            if args.gui and not settings.get("model_name"):
+                saved = initial_store.model_name if initial_store else None
+                if models:
+                    settings["model_name"] = next(iter(models))
+                elif not settings.get("base_url") and (not saved or "::" in saved or saved in AGNES_CHAT_MODELS):
+                    # 仅保存连接不改变默认选择，新会话偏好由 GUI 在初始化时应用。
+                    settings.update(model_name=AGNES_TEST_MODEL, base_url=AGNES_CN_BASE_URL)
+                    for identity in AGNES_CHAT_MODELS:
+                        model_inputs.setdefault(identity, ["text"])
+            if args.gui and args.agnes and not args.model and models and AGNES_TEST_MODEL not in models:
+                startup.settings["model_name"] = next(
+                    (key for key, spec in models.items() if spec.provider == "agnes"), AGNES_TEST_MODEL)
             model_name = startup.select(initial_store, bool(extensions))
             themes = {}
             theme_name = settings.get("theme", "system")
@@ -346,7 +366,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             )
             prompt_templates = {} if args.no_prompt_templates else discover_prompt_templates(
                 cwd, user_dir=user_dir, project_trusted=trusted,
-                paths=[*(args.prompt_template or []), *packages.prompts], warn=warn,
+                paths=[*((args.prompt_template or []) if original else []), *packages.prompts], warn=warn,
             )
             options = {
                 "retry": settings.get("retry"),
@@ -366,10 +386,14 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
                 "extensions": extensions or None,
                 "mcp_servers": mcp_servers,
             }
+            if args.gui:
+                # 首次启动可以先进入设置添加连接。实际发送仍由凭据解析器校验。
+                options["allow_login"] = True
 
             if args.model_input is not None:
                 model_inputs[model_name] = args.model_input.split(",")
-            return Resources(model_name, model_inputs, options, packages, themes, theme_name, warnings)
+            return Resources(model_name, model_inputs, options, packages, themes, theme_name, warnings,
+                             settings.get("compaction", {}), explicit_model=args.model is not None)
 
         resources = prepare(trusted, {})
         for warning in resources.warnings:
@@ -399,6 +423,16 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             ))
         if args.interactive:
             live = LiveSettings(cwd, user_dir, trusted, resources, prepare)
+            if args.gui:
+                from water_agent.gui import run_gui
+
+                def workspace(target: Path) -> LiveSettings:
+                    local_files = SessionFiles(target, user_dir, args.session_dir)
+                    allowed = choose_trust(target, user_dir, False if args.trust_override is False else None, False)
+                    configure = partial(prepare, cwd=target, files=local_files, initial_store=None, original=False)
+                    return LiveSettings(target, user_dir, allowed, configure(allowed, {}), configure)
+
+                return run_gui(live, None if args.no_session else files.directory, workspace, stream=stream)
             asyncio.run(start_interactive(live, stream=stream, directory=None if args.no_session else files.directory,
                                           tui=not args.no_tui))
             return 0

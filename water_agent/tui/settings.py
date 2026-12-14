@@ -4,13 +4,13 @@ import asyncio
 import json
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from water_agent.agent_session import AgentSession
 from water_agent.app import create_session
-from water_agent.config import load_settings_file, load_trust_file, merge_settings, resolve_project_trust
+from water_agent.config import load_settings_file, load_trust_file, merge_settings, resolve_project_trust, validate_compaction
 from water_agent.packages import PackageResources
 from water_agent.providers.options import ModelOptions
 from water_agent.themes import Theme
@@ -65,6 +65,8 @@ class Resources:
     themes: dict[str, Theme]
     theme: str
     warnings: list[str]
+    compaction: dict = field(default_factory=dict)
+    explicit_model: bool = False
 
 
 class SessionOwner:
@@ -76,8 +78,8 @@ class SessionOwner:
 
     async def open(self, resources: Resources, previous: AgentSession | None = None) -> AgentSession:
         ready = asyncio.get_running_loop().create_future()
-        options = dict(resources.options, model_inputs=resources.inputs,
-                       allow_login=sys.stdin.isatty() and sys.stdout.isatty())
+        options = dict(resources.options, model_inputs=resources.inputs)
+        options.setdefault("allow_login", sys.stdin.isatty() and sys.stdout.isatty())
         name = resources.model_name
         if previous:
             name = previous.model_name or name
@@ -86,6 +88,7 @@ class SessionOwner:
         async def own() -> None:
             try:
                 async with create_session(name, **options) as session:
+                    session.configure_compaction(resources.compaction)
                     if previous:
                         session.inherit_history(previous)
                     ready.set_result(session)
@@ -130,6 +133,35 @@ class LiveSettings:
     def select_theme(self, name: str) -> None:
         self.resources.theme = name
         self.overrides["theme"] = name
+
+    def save_compaction(self, scope: str, enabled: bool, keep: int, reserve: int) -> None:
+        path = self.user_dir / "settings.json"
+        data = load_settings_file(path)
+        policy = data.setdefault("compaction", {})
+        values = {"keepRecentTokens": keep, "reserveTokens": reserve}
+        spec = self.session.model_spec
+        key = f"{spec.provider}/{spec.model_id}" if spec else self.session.model_name
+        if scope == "reset":
+            policy.get("modelOverrides", {}).pop(key, None)
+        elif scope in ("model", "global"):
+            policy["enabled"] = enabled
+            if scope == "global":
+                policy.update(values)
+            else:
+                policy.setdefault("modelOverrides", {})[key] = values
+        else:
+            raise ValueError("请选择有效的压缩配置范围")
+        validate_compaction(policy)
+        project = load_settings_file(self.cwd / ".water_agent/settings.json") if self.trusted else {}
+        effective = merge_settings(data, project, {}, project_trusted=self.trusted)["compaction"]
+        previous = self.session.compaction_options
+        self.session.configure_compaction(effective)
+        try:
+            _save(path, data)
+        except OSError:
+            self.session.configure_compaction(previous)
+            raise
+        self.resources.compaction = effective
 
     async def apply(self, command: str) -> str:
         action, *args = command.split()

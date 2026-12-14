@@ -7,11 +7,11 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from water_agent.agent_session import AgentSession
 from water_agent.cli import main
-from water_agent.gui import Desktop, page
+from water_agent.gui import Bridge, Desktop, page
 from water_agent.startup import SessionFiles
 from water_agent.tools.read import create_read_tool
 
@@ -27,7 +27,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         self.seen = []
 
         async def model(history, **options):
-            self.seen.append(history)
+            self.seen.append(history.copy())
             return answer("收到 **问题**")
 
         self.session = AgentSession(model, {"read": create_read_tool(self.root)}, cwd=self.root, model_name="test",
@@ -129,6 +129,41 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(fork["id"], state["id"])
         self.assertEqual(len(fork["tree"]), 3)
 
+    async def test_tool_result_visible_while_next_turn_is_running(self):
+        (self.root / "a.txt").write_text("文件已读取", encoding="utf-8")
+        wait = asyncio.Event()
+
+        async def model(history, **options):
+            if history[-1]["role"] == "user":
+                return {"role": "assistant", "content": [
+                    {"type": "tool_call", "id": "c", "name": "read", "arguments": {"path": "a.txt"}}]}
+            wait.set()
+            await asyncio.Event().wait()
+
+        self.session.model = model
+        await self.do("prompt", text="读取")
+        await asyncio.wait_for(wait.wait(), 2)
+        self.assertEqual((await self.do("sync"))["tools"][0]["text"], "文件已读取")
+        self.assertEqual((await self.do("sync", toolOffset=1))["tools"], [])
+        self.assertEqual((await self.do("cancel"))["messages"][-1]["role"], "tool")
+
+    async def test_bridge_rejects_requests_from_other_pages(self):
+        bridge = Bridge(asyncio.get_running_loop(), self.gui, lambda _: self.live)
+        self.assertIn("error", bridge.request("not-this-window", {"type": "state"}))
+        result = await asyncio.to_thread(bridge.request, bridge._key, {"type": "state"})
+        self.assertEqual(result["data"]["id"], self.session.session_id)
+
+    async def test_no_stream_and_keyboard_draft(self):
+        desktop = Desktop(self.live, None, stream=False)
+        async def nonstream(history):
+            return answer("非流式回答")
+        self.session.model = nonstream
+        await desktop.command({"type": "prompt", "text": "测试"})
+        async with asyncio.timeout(2):
+            while (state := await desktop.command({"type": "sync"}))["busy"]:
+                await asyncio.sleep(.01)
+        self.assertEqual(state["messages"][-1]["text"], "非流式回答")
+
     async def test_no_session_and_unsafe_messages(self):
         gui = Desktop(self.live, None)
         self.session.messages += [answer('<script>alert(1)</script> ![leak](https://example.org)\n\n'
@@ -143,6 +178,16 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WindowTests(unittest.TestCase):
+    def test_gui_starts_before_live_session_exists(self):
+        with TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+             patch.dict(os.environ, {"OPENAI_API_KEY":"test"}), patch("webview.create_window") as create, \
+             patch("webview.start") as start:
+            client = Mock(close=AsyncMock())
+            self.assertEqual(main(["--gui", "--model", "test", "--cwd", tmp], client_factory=lambda **kw: client), 0)
+            create.assert_called_once()
+            start.assert_called_once()
+            client.close.assert_awaited_once()
+
     def test_cli_reuses_settings_and_never_prompts_in_terminal(self):
         with TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
              patch("builtins.input", side_effect=AssertionError), patch("water_agent.gui.run_gui", return_value=0) as run:
@@ -155,6 +200,18 @@ class WindowTests(unittest.TestCase):
         for args in (["--mode", "rpc"], ["-p"], ["--interactive"], ["question"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 main(["--gui", *args])
+
+    def test_workspace_picker_does_not_inherit_command_line_trust(self):
+        with TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+             patch("water_agent.gui.run_gui", return_value=0) as run:
+            new = Path(tmp) / "other"
+            new.mkdir()
+            self.assertEqual(main(["--gui", "--agnes", "--approve", "--cwd", tmp]), 0)
+            live, original, workspace = run.call_args.args
+            self.assertTrue(live.trusted)
+            target = workspace(new)
+            self.assertFalse(target.trusted)
+            self.assertNotEqual(original, target.resources.options["store_factory"].directory)
 
     def test_bundled_page_contains_no_credentials_or_external_scripts(self):
         with patch.dict(os.environ, {"AGNES_API_KEY": "never-in-the-window"}):

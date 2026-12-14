@@ -176,6 +176,7 @@ def _read_preview(file: BinaryIO) -> str | None:
         if message["role"] != "user":
             continue
         text = " ".join(block["text"] for block in message["content"] if block["type"] == "text")
+        text = text[:message.get("prompt_length")]
         printable = "".join(c if c.isprintable() else " " for c in text)
         clean = " ".join(printable.split()) or "（无用户文本）"
         return clean if len(clean) <= 60 else clean[:59] + "…"

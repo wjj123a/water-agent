@@ -14,7 +14,7 @@ from water_agent.agent.messages import has_images, is_failed_reply, iter_replay
 from water_agent.agent.result import AgentResult
 from water_agent.compaction import (
     ContextBudget, ContextBudgetExceeded, estimate_context_tokens, generate_summary, prepare_compaction,
-    resolve_context_budget, generate_branch_summary,
+    resolve_context_budget, generate_branch_summary, estimate_tokens, find_cut_point,
 )
 from water_agent.context_files import collect_files
 from water_agent.prompt_templates import PromptTemplate
@@ -25,7 +25,7 @@ from water_agent.model_requests import RetryPolicy, request_model
 from water_agent.providers.options import ModelOptions, wire_options
 from water_agent.usage import UsageStats
 from water_agent.providers.model_registry import ModelSpec, RegisteredModel, require_image_input
-from water_agent.resources import expand_user_input
+from water_agent.resources import FileContext, expand_user_input
 from water_agent.session_store import (
     SessionContext, SessionStore, build_session_context, branch_summary_message, page_bounds, validate_session_name,
     validate_tags,
@@ -43,6 +43,7 @@ class AgentSession:
         model_name: str | None = None,
         cwd: str | Path | None = None,
         available_models: Callable[[], dict[str, ModelSpec]] | None = None,
+        describe_model: Callable[[str], ModelSpec] | None = None,
         credentials: CredentialResolver | None = None,
         retry: RetryPolicy | dict | None = None,
         model_options: ModelOptions | dict | None = None,
@@ -63,6 +64,7 @@ class AgentSession:
         self.model_name = model_name
         self.cwd = Path(cwd or (initial_store.header["cwd"] if initial_store else Path.cwd())).resolve()
         self._available_models = available_models
+        self._describe_model = describe_model
         self._memory_id: str | None = None
         self.session_name: str | None = None
         self.session_tags: list[str] = []
@@ -77,6 +79,7 @@ class AgentSession:
         self.tool_execution = tool_execution
         self._budget_override = context_budget
         self._auto_compact = auto_compact
+        self.compaction_options: dict = {}
         self.context_budget = self._budget_for(model)
         self.mcp = mcp
         self.skills = dict(skills or {})
@@ -151,6 +154,12 @@ class AgentSession:
             catalog.setdefault(self.model_name, self.model_spec)
         return [{"name": name, **asdict(spec)} for name, spec in catalog.items()]
 
+    def describe_model(self, name: str) -> ModelSpec:
+        """查询模型能力，不连接服务或读取凭据。"""
+        if self._describe_model is None:
+            raise ValueError("当前会话没有配置模型目录")
+        return self._describe_model(name)
+
     @property
     def requires_images(self) -> bool:
         return has_images(self.messages)
@@ -162,10 +171,37 @@ class AgentSession:
     def _budget_for(self, model: Callable, options: ModelOptions | None = None) -> ContextBudget | None:
         """每次从原始设置计算，切回大窗口时不会沿用小窗口的限制。"""
         spec = model.spec if isinstance(model, RegisteredModel) else None
-        return resolve_context_budget(spec, options or self.model_options, self._budget_override,
-                                      auto_compact=self._auto_compact)
+        configured = self._budget_override
+        policy = self._policy(spec)
+        enabled = self._auto_compact and self.compaction_options.get("enabled", True)
+        if policy and configured is None and spec and spec.context_window:
+            configured = ContextBudget(spec.context_window)
+        if configured is not None and policy:
+            configured = replace(configured, auto_compact=configured.auto_compact and enabled,
+                                 keep_recent_tokens=configured.keep_recent_tokens or policy.get("keepRecentTokens"),
+                                 reserve_tokens=configured.reserve_tokens or policy.get("reserveTokens", 0))
+        return resolve_context_budget(spec, options or self.model_options, configured, auto_compact=enabled)
 
-    def set_thinking(self, level: str, budget: int | None = None) -> None:
+    def _policy(self, spec: ModelSpec | None) -> dict:
+        key = f"{spec.provider}/{spec.model_id}" if spec else self.model_name
+        return {**self.compaction_options, **self.compaction_options.get("modelOverrides", {}).get(key, {})}
+
+    @property
+    def keep_recent_tokens(self) -> int:
+        if self._budget_override and self._budget_override.keep_recent_tokens:
+            return self._budget_override.keep_recent_tokens
+        return self._policy(self.model_spec).get("keepRecentTokens", 20_000)
+
+    def configure_compaction(self, options: dict) -> None:
+        previous = self.compaction_options
+        self.compaction_options = deepcopy(options)
+        try:
+            self.context_budget = self._budget_for(self.model)
+        except ValueError:
+            self.compaction_options = previous
+            raise
+
+    def set_thinking(self, level: str | None, budget: int | None = None) -> None:
         if self._running:
             raise RuntimeError("请等待当前任务结束后再切换推理等级")
         if self.model_spec is None:
@@ -487,6 +523,27 @@ class AgentSession:
         self.session_name, self.session_tags = source.session_name, source.session_tags.copy()
         self.usage_stats = source.usage_stats
 
+    async def prepare_new_model(self, name: str, thinking: str | None = None) -> tuple[Callable, ModelOptions, ContextBudget | None]:
+        """为新会话验证候选，不让旧会话的图片限制或模型记录影响新选择。"""
+        if self._running or self._resolve_model is None:
+            raise RuntimeError("当前无法切换模型")
+        selected = self._resolve_model(name, False)
+        options = self._options_for(selected)
+        if thinking is not None:
+            options = replace(options, thinking=thinking, thinking_budget=None)
+            if isinstance(selected, RegisteredModel):
+                wire_options(selected.spec, options)
+        budget = self._budget_for(selected, options)
+        if self.credentials and isinstance(selected, RegisteredModel) and selected.spec.api != "custom":
+            await self.credentials.resolve(selected.spec.provider)
+        return selected, options, budget
+
+    async def new_with_model(self, name: str, thinking: str | None = None) -> None:
+        selected, options, budget = await self.prepare_new_model(name, thinking)
+        self.reset()
+        self.model, self.model_name = selected, name
+        self.model_options, self.context_budget = options, budget
+
     def reset(self) -> None:
         """开始新对话，保留初始系统提示词和当前模型、工具配置。"""
         if self._running:
@@ -551,6 +608,26 @@ class AgentSession:
                 self._store.usage_snapshot = asdict(self.usage_stats)
             self._store.append_message(message)
             self._saved_count += 1
+
+    def preview_compaction(self, keep_recent_tokens: int) -> dict:
+        """仅读取活动分支，复用正式压缩的切点，排除系统提示和旧摘要。"""
+        rows = self._store.get_branch() if self._store else []
+        messages = [r["message"] for r in build_session_context(rows).replay_entries()]
+        cut = find_cut_point(messages, keep_recent_tokens=keep_recent_tokens)
+        estimated = sum(map(estimate_tokens, messages))
+        reason = ""
+        if not rows:
+            reason = "会话没有已保存的历史" if self._store_factory else "此会话未启用持久化"
+        elif rows[-1]["type"] == "compaction":
+            reason = "这个分支刚刚压缩过，继续对话后再试"
+        elif estimated < keep_recent_tokens:
+            reason = f"当前历史约 {estimated:,} tokens，少于保留目标 {keep_recent_tokens:,}"
+        elif cut is None:
+            reason = "保留最近消息和完整工具调用后，没有更早的记录可压缩"
+        removed = cut.first_kept_index if cut and not reason else 0
+        return {"estimated": estimated, "keep": keep_recent_tokens, "removed": removed,
+                "retained": len(messages) - removed, "retainedTokens": sum(map(estimate_tokens, messages[removed:])),
+                "reason": reason}
 
     async def compact(
         self, *, keep_recent_tokens: int = 20_000, custom_instructions: str | None = None,
@@ -653,6 +730,7 @@ class AgentSession:
         text: str,
         *,
         images: list[dict[str, str]] | None = None,
+        file_context: FileContext | None = None,
         on_event: Callable[[dict], None] | None = None,
         stream_text: bool = True,
         options: ModelOptions | dict | None = None,
@@ -677,7 +755,8 @@ class AgentSession:
         self._running = True
         try:
             with event_scope(on_event, "agent") as end:
-                history = await self._prompt(text, images, on_event, stream_text, self.model_options.merge(options))
+                history = await self._prompt(text, images, on_event, stream_text, self.model_options.merge(options),
+                                             file_context)
                 if on_event is not None:
                     end.update(AgentResult.from_history(history).end_event())
                 return history
@@ -687,18 +766,19 @@ class AgentSession:
     async def _prompt(
         self, text: str, images: list[dict[str, str]] | None,
         on_event: Callable[[dict], None] | None, stream_text: bool, options: ModelOptions,
+        file_context: FileContext | None = None,
     ) -> list[dict]:
         api = self.extensions
         mcp_command = is_mcp_command(text)
         mcp = self.mcp if mcp_command else None
         if mcp_command and mcp is None:
             raise ValueError("未配置 MCP 服务，请指定 --mcp-config 或 mcp_servers")
-        if mcp is not None and images:
+        if mcp is not None and (images or file_context):
             raise ValueError("MCP 命令只接受文本参数")
         expand_mcp = mcp is not None and text.split(maxsplit=1)[0] == "/mcp-prompt"
         command = api.command_for(text) if api else None
         if command is not None or (mcp is not None and not expand_mcp):
-            if images:
+            if images or file_context:
                 raise ValueError("扩展命令只接受文本参数")
             with event_scope(on_event, "message") as end:
                 output: str | Awaitable[str]
@@ -745,6 +825,10 @@ class AgentSession:
         try:
             # 外部模板可能包含多条示例对话，按原角色传递，不递归执行正文中的命令。
             inputs = await mcp.expand(text) if mcp is not None else [self._user_message(text, images)]
+            if file_context:
+                block = inputs[0]["content"][0]
+                inputs[0].update(prompt_length=len(block["text"]), file_names=file_context.names.copy())
+                block["text"] += "\n\n" + file_context.text
             # 如果上一次写入失败，先补齐历史，避免重跑模型和工具。
             self._save_pending_messages()
             history = await run_agent(

@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from .auth import ApiKeyCredential, Credential, CredentialError, CredentialResolver, OAuthCredential
+from .custom import custom_id
 from .model_registry import CHAT_API, ModelSpec, RegisteredModel
 from .openai_chat import OpenAIChatModel, build_model_error
 from .openai_client import AGNES_CN_BASE_URL, create_openai_client
@@ -16,7 +17,7 @@ from .protocols.transport import PROVIDERS, create_native_model, openai_transpor
 
 
 def known_provider(name: str) -> bool:
-    return name in ("openai", "agnes") or any(name in providers for providers in PROVIDERS.values())
+    return custom_id(name) or name in ("openai", "agnes") or any(name in providers for providers in PROVIDERS.values())
 
 
 class ProviderClients:
@@ -35,12 +36,25 @@ class ProviderClients:
 
     def _adapter(self, spec: ModelSpec, credential: Credential | None) -> Callable:
         provider = spec.provider
-        if provider in ("openai", "agnes"):
+        custom = custom_id(provider)
+        if custom or provider in ("openai", "agnes"):
             if not isinstance(credential, ApiKeyCredential) or not credential.key:
                 raise CredentialError(f"缺少 {provider} 的 API Key")
+            config = credential.env or {}
+            if custom and (config.get("api") != spec.api or spec.model_id not in config.get("models", "").split()):
+                raise CredentialError("自定义连接配置已变化，请重新选择模型")
             if provider not in self.clients or self.clients[provider][0] != credential:
-                url = AGNES_CN_BASE_URL if provider == "agnes" else self.openai_url
-                client = create_openai_client(self.factory, api_key=credential.key, base_url=url)
+                if custom:
+                    http = self.http.get(provider)
+                    if http is None:
+                        http = httpx.AsyncClient(timeout=120, follow_redirects=False, trust_env=False)
+                        self.stack.push_async_callback(http.aclose)
+                        self.http[provider] = http
+                    client = self.factory(api_key=credential.key, base_url=config["url"], http_client=http,
+                                          organization="", project="")
+                else:
+                    url = AGNES_CN_BASE_URL if provider == "agnes" else self.openai_url
+                    client = create_openai_client(self.factory, api_key=credential.key, base_url=url)
                 # 请求退避统一交给会话，避免 SDK 嵌套重试。
                 if type(client).__module__.startswith("openai") and hasattr(client, "max_retries"):
                     client.max_retries = 0
@@ -63,7 +77,7 @@ class ProviderClients:
 
     def select(self, spec: ModelSpec, *, allow_login: bool = False) -> RegisteredModel:
         provider = spec.provider
-        if provider in ("openai", "agnes"):
+        if custom_id(provider) or provider in ("openai", "agnes"):
             if spec.api not in (CHAT_API, "openai-responses"):
                 raise ValueError(f"模型 {spec.model_id} 暂不支持协议 {spec.api}")
         elif provider not in PROVIDERS.get(spec.api, set()):

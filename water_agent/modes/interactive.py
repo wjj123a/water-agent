@@ -413,6 +413,8 @@ async def run_interactive(
                 elif parts[0] == "/compact":
                     try:
                         keep, focus = _parse_compact(command)
+                        if command.split()[1:2] != ["--keep"]:
+                            keep = getattr(session, "keep_recent_tokens", keep)
                     except ValueError as error:
                         notify(str(error))
                     else:

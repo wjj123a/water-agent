@@ -1,4 +1,5 @@
 import sys
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
@@ -80,6 +81,12 @@ def render_project_context(context_files: list[dict[str, str]]) -> str:
 
     body = "\n\n".join(sections)
     return f"<project_context>\n{body}\n</project_context>"
+
+
+@dataclass(frozen=True)
+class FileContext:
+    text: str
+    names: list[str]
 
 
 def process_file_arguments(

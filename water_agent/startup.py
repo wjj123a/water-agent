@@ -7,7 +7,7 @@ from uuid import uuid4
 from water_agent.config import load_settings
 from water_agent.providers.clients import known_provider
 from water_agent.providers.model_registry import ModelSpec, parse_models
-from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
+from water_agent.providers.openai_client import AGNES_CHAT_MODELS, AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.session_store import SessionInfo, SessionStore, session_directory
 
 
@@ -79,4 +79,7 @@ def load_startup(
     if sdk and model is not None and (models is not None or catalog is None) and not agnes and base_url is None:
         settings.pop("base_url", None)
     inputs = dict(model_inputs if model_inputs is not None else (settings.get("model_inputs") or {}))
+    if not sdk and catalog is None and settings.get("base_url", "").rstrip("/") == AGNES_CN_BASE_URL:
+        for name in AGNES_CHAT_MODELS:
+            inputs.setdefault(name, ["text"])
     return Startup(settings, catalog, inputs, model)

@@ -2,6 +2,11 @@ import os
 
 AGNES_CN_BASE_URL = "https://api.agnes-ai.cn/v1"
 AGNES_TEST_MODEL = "agnes-2.5-flash"
+# 国内站 /models 返回的对话模型，供没有联网刷新目录时选择。
+AGNES_CHAT_MODELS = (
+    AGNES_TEST_MODEL, "agnes-2.5-pro", "agnes-3.0-flash", "agnes-3.0-pro",
+    "agnes-2.5-pro-alpha", "agnes-2.5-pro-beta", "agnes-2.5-pro-theta",
+)
 
 
 def create_openai_client(client_factory, *, api_key_env=None, base_url=None, api_key=None):

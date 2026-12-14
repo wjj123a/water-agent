@@ -29,7 +29,13 @@ def merge_settings(
     for layer in layers:
         for key, value in layer.items():
             # 4. 跳过值为 None 的字段
-            if key in ("model_options", "retry") and isinstance(value, dict):
+            if key == "compaction" and isinstance(value, dict):
+                prior = merged.get(key, {})
+                models = dict(prior.get("modelOverrides", {}))
+                for name, tokens in value.get("modelOverrides", {}).items():
+                    models[name] = {**models.get(name, {}), **tokens}
+                merged[key] = {**prior, **value, "modelOverrides": models}
+            elif key in ("model_options", "retry") and isinstance(value, dict):
                 merged[key] = {**(merged.get(key) or {}), **value}
             elif key == "packages" and value is not None:
                 merged[key] = [*merged.get(key, []), *value]
@@ -38,6 +44,19 @@ def merge_settings(
 
     # 5. 返回合并结果的深拷贝
     return copy.deepcopy(merged)
+
+
+def validate_compaction(options: dict) -> None:
+    if not isinstance(options, dict) or type(options.get("enabled", True)) is not bool:
+        raise ValueError("compaction 应为对象，enabled 应为布尔值")
+    models = options.get("modelOverrides", {})
+    if not isinstance(models, dict) or any(not name or not isinstance(v, dict) for name, v in models.items()):
+        raise ValueError("compaction.modelOverrides 应按模型提供配置对象")
+    for section in (options, *models.values()):
+        for key, minimum in (("keepRecentTokens", 1), ("reserveTokens", 0)):
+            value = section.get(key, minimum)
+            if type(value) is not int or not minimum <= value <= 2**53 - 1:
+                raise ValueError(f"{key} 应为不小于 {minimum} 的安全整数")
 
 
 def load_settings_file(path: Path) -> dict:
@@ -58,6 +77,7 @@ def load_settings_file(path: Path) -> dict:
         raise ValueError(f"{path} 中的 enabled_tools 必须是字符串列表")
 
     try:
+        validate_compaction(settings.get("compaction", {}))
         parse_models(settings.get("models"))
         ModelOptions().merge(settings.get("model_options"))
         RetryPolicy.parse(settings.get("retry"))

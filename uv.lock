@@ -1713,6 +1713,15 @@ wheels = [
 ]
 
 [[package]]
+name = "types-pygments"
+version = "2.21.0.20261122"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/7e/fb/9133f6bef7a3123462e5604207f6b7f8c3b7dd2c032ef00e983536468b35/types_pygments-2.21.0.20261122.tar.gz", hash = "sha256:05cf2c546f607c89a6ea93b939939a40fe8af277da9084b2d0774e4926002f84", size = 21803, upload-time = "2026-11-22T08:59:56.306Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f4/6f/a160652e16cdff022009e878dcb8c260be3a29b03b16d53bb7050f39c645/types_pygments-2.21.0.20261122-py3-none-any.whl", hash = "sha256:2f1a2ee6db3c464d344bd5bb591a2faf7e433f1aa8adc7cd3ae8e529f3f2a5f2", size = 29254, upload-time = "2026-11-22T08:59:55.508Z" },
+]
+
+[[package]]
 name = "typing-extensions"
 version = "4.16.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1773,6 +1782,7 @@ dependencies = [
     { name = "prompt-toolkit" },
     { name = "pygments" },
     { name = "pywebview" },
+    { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "pyyaml" },
     { name = "referencing" },
     { name = "rich" },
@@ -1781,6 +1791,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "types-jsonschema" },
+    { name = "types-pygments" },
 ]
 
 [package.metadata]
@@ -1798,13 +1809,17 @@ requires-dist = [
     { name = "prompt-toolkit", specifier = ">=3.0.48,<4" },
     { name = "pygments", specifier = ">=2.18,<3" },
     { name = "pywebview", specifier = ">=6.2,<7" },
+    { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=310" },
     { name = "pyyaml", specifier = ">=6.0.2,<7" },
     { name = "referencing", specifier = ">=0.35,<1" },
     { name = "rich", specifier = ">=13.9,<16" },
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "types-jsonschema", specifier = ">=4.26.0.20261006" }]
+dev = [
+    { name = "types-jsonschema", specifier = ">=4.26.0.20261006" },
+    { name = "types-pygments", specifier = ">=2.21.0.20261122" },
+]
 
 [[package]]
 name = "wcwidth"

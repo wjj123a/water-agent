@@ -18,7 +18,7 @@ def _summary(message: dict) -> str:
         parts = []
         for block in message["content"]:
             if block["type"] == "text":
-                parts.append(block["text"])
+                parts.append(block["text"][:message.get("prompt_length")])
             elif block["type"] == "image":
                 parts.append("[图片]")
             elif block["type"] == "tool_call":

@@ -4,6 +4,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 
+from ..custom import CustomProviders, custom_id
 from .credentials import ApiKeyCredential, Credential, OAuthCredential
 from .oauth import CodexOAuth, Notify, OAuthProvider
 from .storage import AuthStorage
@@ -46,6 +47,7 @@ class CredentialResolver:
             if home is not None:
                 storage = AuthStorage(home / ".water_agent" / "auth.json")
         self._storage = storage
+        self.custom = CustomProviders(storage.path.with_name("providers.json") if storage else None)
         self.temporary = dict(temporary or {})
         self.oauth: dict[str, OAuthProvider] = {"openai-codex": CodexOAuth(), **(oauth or {})}
 
@@ -57,6 +59,10 @@ class CredentialResolver:
 
     def snapshot(self, provider: str, *, custom_openai_url: bool = False) -> Credential | None:
         """供同步选模校验使用。OAuth 刷新只在异步入口执行。"""
+        if custom_id(provider):
+            info, key = self.custom.connection(provider)
+            return ApiKeyCredential(key, {"url": info["baseUrl"], "api": info["api"],
+                                          "models": " ".join(info["models"])})
         value = self.temporary.get(provider)
         if value is None and self._storage is not None:
             value = self._storage.read_sync(provider)

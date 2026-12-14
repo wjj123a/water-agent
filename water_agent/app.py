@@ -19,6 +19,7 @@ from water_agent.model_requests import RetryPolicy
 from water_agent.providers.options import ModelOptions
 from water_agent.providers.clients import ProviderClients, known_provider
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL
+from water_agent.providers.custom import custom_id
 from water_agent.providers.protocols.transport import PROVIDERS
 from water_agent.session_store import SessionStore, build_session_context
 from water_agent.skills import Skill
@@ -90,6 +91,8 @@ async def create_session(
                 provider, separator, local_name = name.partition("::")
                 if not separator:
                     provider, local_name = default_provider, name
+                if custom_id(provider):
+                    return credentials.custom.describe(provider, local_name)
                 if name not in candidates and not (api and provider in api.providers) and not (
                     separator and known_provider(provider)
                 ):
@@ -126,11 +129,18 @@ async def create_session(
         if initial_store is not None and not needs_images:
             context = build_session_context(initial_store.get_branch())
             needs_images = has_images(row["message"] for row in context.replay_entries())
+        def available_models() -> dict[str, ModelSpec]:
+            if catalog is not None:
+                return {name: describe(name) for name in catalog}
+            # 恢复时的自定义连接可能已被移除。动态目录由 GUI 从当前用户配置刷新。
+            return {name: describe(name) for name in candidates if not custom_id(name.partition("::")[0])}
+
         session = AgentSession(
             resolve_model(model_name, needs_images, startup=True),
             tools,
             cwd=cwd,
-            available_models=lambda: {name: describe(name) for name in (catalog if catalog is not None else candidates)},
+            available_models=available_models,
+            describe_model=describe,
             credentials=credentials,
             retry=retry,
             model_options=model_options,

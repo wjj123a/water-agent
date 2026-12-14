@@ -32,6 +32,8 @@ class UserMessage(TypedDict):
     role: Literal["user"]
     content: list[TextBlock | ImageBlock]
     is_tool_attachment: NotRequired[bool]
+    file_names: NotRequired[list[str]]
+    prompt_length: NotRequired[int]
 
 
 class AssistantMessage(TypedDict):
@@ -83,6 +85,11 @@ def validate_message(message: object, *, allow_system: bool = True) -> Message:
         raise ValueError("会话文件不能保存 system 消息")
     if "is_tool_attachment" in message and (role != "user" or not isinstance(message["is_tool_attachment"], bool)):
         raise ValueError("is_tool_attachment 仅用于用户图片块，必须为布尔值")
+    if "file_names" in message or "prompt_length" in message:
+        if (role != "user" or type(message.get("prompt_length")) is not int or message["prompt_length"] < 0
+                or not isinstance(message.get("file_names"), list)
+                or not all(isinstance(name, str) for name in message["file_names"])):
+            raise ValueError("附件预览信息无效")
     if role == "tool_result":
         _required_string(message, "tool_call_id")
         _required_string(message, "tool_name")
