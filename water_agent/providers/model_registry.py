@@ -27,6 +27,9 @@ class ModelRegistry:
     def supports_images(self, provider: str, model_name: str) -> bool:
         return "image" in self.model_registry[(provider, model_name)]["input"]
 
+    def contains(self, provider: str, model_name: str) -> bool:
+        return (provider, model_name) in self.model_registry
+
     def get_model(self, provider: str, model_name: str, *, require_images: bool = False):
         entry = self.model_registry[(provider, model_name)]
         if require_images:

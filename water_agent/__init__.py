@@ -2,10 +2,14 @@
 
 from water_agent.agent.result import AgentResult
 from water_agent.compaction import ContextBudget, ContextBudgetExceeded, SummaryError
+from water_agent.extensions import ExtensionAPI
+from water_agent.prompt_templates import PromptTemplate, discover_prompt_templates, expand_prompt_template
 from water_agent.sdk import Agent, create_agent
 from water_agent.skills import Skill, discover_skills, load_skill_body
 
 __all__ = [
     "Agent", "AgentResult", "ContextBudget", "ContextBudgetExceeded", "SummaryError", "create_agent",
     "Skill", "discover_skills", "load_skill_body",
+    "PromptTemplate", "discover_prompt_templates", "expand_prompt_template",
+    "ExtensionAPI",
 ]

@@ -21,6 +21,8 @@ _WORKSPACE_TOOLS = (
     (BASH_TOOL_DEFINITION, create_bash_tool),
 )
 
+BUILTIN_TOOL_NAMES = frozenset(definition["name"] for definition, _ in _WORKSPACE_TOOLS)
+
 
 def create_workspace_tools(
         cwd: str | Path,

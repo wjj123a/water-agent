@@ -1,13 +1,19 @@
+import asyncio
+import inspect
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from water_agent.agent.loop import run_agent
+from water_agent.agent.result import AgentResult
 from water_agent.compaction import (
     ContextBudget, ContextBudgetExceeded, estimate_context_tokens, generate_summary, prepare_compaction,
 )
+from water_agent.prompt_templates import PromptTemplate
+from water_agent.extensions import ExtensionAPI
+from water_agent.resources import expand_user_input
 from water_agent.session_store import SessionContext, SessionStore, build_session_context
-from water_agent.skills import Skill, expand_skill_command, format_skills_for_prompt
+from water_agent.skills import Skill, format_skills_for_prompt
 
 
 class AgentSession:
@@ -24,6 +30,8 @@ class AgentSession:
         initial_store: SessionStore | None = None,
         context_budget: ContextBudget | None = None,
         skills: dict[str, Skill] | None = None,
+        prompt_templates: dict[str, PromptTemplate] | None = None,
+        extensions: ExtensionAPI | None = None,
     ):
         self.model = model
         self.model_name = model_name
@@ -32,6 +40,7 @@ class AgentSession:
         self.tool_definitions = tool_definitions
         self.context_budget = context_budget
         self.skills = dict(skills or {})
+        self.prompt_templates = dict(prompt_templates or {})
         catalog = format_skills_for_prompt(self.skills) if "read" in tools else ""
         self._system_prompt = "\n\n".join(part for part in (system_prompt, catalog) if part)
         self._store_factory = store_factory
@@ -39,14 +48,21 @@ class AgentSession:
         self._running = False
         self._steering: deque[dict] = deque()
         self._follow_ups: deque[dict] = deque()
+        self.extensions: ExtensionAPI | None = None
         self.reset()
+        self.extensions = extensions
+        if extensions is not None:
+            for name in extensions.commands:
+                self.prompt_templates.pop(name, None)
         if initial_store is not None:
             self._store = initial_store
             self.messages.extend(build_session_context(initial_store.get_branch()).to_messages())
             self._saved_count = len(self.messages)
 
     def _user_message(self, text: str, images: list[dict[str, str]] | None = None) -> dict:
-        text = expand_skill_command(text, self.skills)
+        if self.extensions and self.extensions.command_for(text):
+            raise ValueError("扩展命令需要在会话空闲时执行")
+        text = expand_user_input(text, self.skills, self.prompt_templates)
         content = [{"type": "text", "text": text}]
         if images:
             content.extend(images)
@@ -144,12 +160,14 @@ class AgentSession:
             self._resolve_model(self.model_name, True)
         return messages
 
-    def _activate_history(self, store: SessionStore, messages: list[dict]) -> None:
+    def _activate_history(self, store: SessionStore, messages: list[dict], reason: str) -> None:
         """存储层写入成功后才替换上下文和保存位置。"""
         self._store = store
         self.messages = messages
         self._saved_count = len(messages)
         self._clear_queues()
+        if self.extensions is not None:
+            self.extensions.start_session(reason)
 
     def branch(self, entry_id: str) -> None:
         """在两轮提问之间切换到指定消息，下一轮从该节点续写。"""
@@ -158,14 +176,14 @@ class AgentSession:
             return
         messages = self._messages_for_path(store.get_branch(entry_id))
         store.branch(entry_id)
-        self._activate_history(store, messages)
+        self._activate_history(store, messages, "branch")
 
     def fork(self, entry_id: str) -> Path:
         """复制到目标消息之前，切换到独立会话并返回新文件路径。"""
         store = self._prepare_navigation(entry_id)
         messages = self._messages_for_path(store.get_branch(entry_id)[:-1])
         target = store.fork(entry_id, model_name=self.model_name)
-        self._activate_history(target, messages)
+        self._activate_history(target, messages, "fork")
         return target.path
 
     def reset(self) -> None:
@@ -178,6 +196,8 @@ class AgentSession:
         # 系统提示由应用重建。新会话首次有消息时才创建文件。
         self._store = None
         self._saved_count = len(self.messages)
+        if self.extensions is not None:
+            self.extensions.start_session("new")
 
     def _save_pending_messages(self) -> None:
         """从第一条尚未成功写入的消息开始，写入失败时保留进度。"""
@@ -280,8 +300,44 @@ class AgentSession:
         if self._running:
             raise RuntimeError("当前会话正在处理上一条输入，请使用 steer() 或 follow_up() 排队")
 
+        api = self.extensions
+        command = api.command_for(text) if api else None
+        if command is not None:
+            if images:
+                raise ValueError("扩展命令只接受文本参数")
+            handler, args = command
+            self._running = True
+            try:
+                try:
+                    output = handler(args)
+                    if inspect.isawaitable(output):
+                        output = await output
+                except Exception as error:
+                    raise RuntimeError(f"扩展命令 {text.split(maxsplit=1)[0]} 执行失败（{type(error).__name__}）") from error
+                if not isinstance(output, str):
+                    raise ValueError("扩展命令必须返回文本")
+                if on_event is not None:
+                    if stream_text:
+                        on_event({"type": "text_delta", "delta": output})
+                    on_event({"type": "message_end"} if stream_text else {"type": "message_end", "text": output})
+                # 直接交给输出层，不把本地命令及结果写入模型历史。
+                return [*self.messages, {"role": "assistant", "content": [{"type": "text", "text": output}],
+                                         "stop_reason": "stop"}]
+            finally:
+                self._running = False
+
         user = self._user_message(text, images)
         budget = self.context_budget
+        if api is not None:
+            observer = on_event
+            stream_text = stream_text and observer is not None
+
+            def forward(event: dict) -> None:
+                api.emit(event)
+                if observer is not None:
+                    observer(event)
+
+            on_event = forward
 
         async def compact_context(history: list[dict], completed_count: int) -> list[dict] | None:
             if budget is None:
@@ -295,7 +351,10 @@ class AgentSession:
             return [*self.messages, *pending] if node_id is not None else None
 
         self._running = True
+        end_event: dict = {"type": "agent_end", "ok": False, "stop_reason": "error"}
         try:
+            if api is not None:
+                api.emit({"type": "agent_start"})
             # 如果上一次写入失败，先补齐历史，避免重跑模型和工具。
             self._save_pending_messages()
             self.messages = await run_agent(
@@ -309,9 +368,15 @@ class AgentSession:
                 get_follow_up_message=self._take_follow_up,
                 context_budget=budget,
                 compact_context=compact_context if self._store is not None or self._store_factory is not None else None,
+                extensions=api,
             )
             self._save_pending_messages()
+            if api is not None:
+                end_event = AgentResult.from_history(self.messages).end_event()
             return self.messages
+        except asyncio.CancelledError:
+            end_event["stop_reason"] = "aborted"
+            raise
         except ContextBudgetExceeded as error:
             if error.completed_history is not None:
                 self.messages = error.completed_history
@@ -320,3 +385,5 @@ class AgentSession:
         finally:
             self._clear_queues()
             self._running = False
+            if api is not None:
+                api.emit(end_event)

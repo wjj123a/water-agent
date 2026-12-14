@@ -187,6 +187,13 @@ async def run_interactive(
                 continue
             if not command:
                 continue
+            if command == "/prompts":
+                if not session.prompt_templates:
+                    notify("当前没有可用的提示词模板。")
+                for template in session.prompt_templates.values():
+                    hint = f" {template.argument_hint}" if template.argument_hint else ""
+                    notify(f"/{template.name}{hint}  {template.description}")
+                continue
             if command == "/skills":
                 if not session.skills:
                     notify("当前没有可用技能。")
@@ -256,6 +263,9 @@ async def run_interactive(
                     notify(f"技能加载失败：{error}")
                     continue
 
+            if running is not None and session.extensions and session.extensions.command_for(text):
+                notify("扩展命令需要在会话空闲时执行。")
+                continue
             if running is None:
                 running = asyncio.create_task(submit(text))
                 # 让提问先启动，立即完成的任务无需再与读行任务竞争。

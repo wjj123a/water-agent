@@ -3,6 +3,8 @@ import copy
 from collections.abc import Awaitable, Callable
 
 from water_agent.compaction import ContextBudget, ContextBudgetExceeded, estimate_context_tokens, is_context_overflow
+from water_agent.extensions import ExtensionAPI
+from water_agent.extensions.api import validate_text_result
 from water_agent.tools.validation import validate_tool_arguments
 
 
@@ -13,6 +15,7 @@ async def execute_tool_call(
     *,
     on_event: Callable[[dict], None] | None = None,
     truncated: bool = False,
+    extensions: ExtensionAPI | None = None,
 ) -> dict:
     name = call["name"]
     identity = {"tool_call_id": call["id"], "tool_name": name}
@@ -32,7 +35,11 @@ async def execute_tool_call(
             if definition is not None:
                 arguments = validate_tool_arguments(definition, arguments)
 
+            if extensions is not None:
+                extensions.check_call(identity, arguments)
             content = await tool(**arguments)
+            if extensions is not None and name in extensions.tools:
+                content = validate_text_result(content)
             is_error = False
         except asyncio.CancelledError:
             if on_event is not None:
@@ -41,6 +48,12 @@ async def execute_tool_call(
         except Exception as error:
             content = [{"type": "text", "text": f"发生错误{error}"}]
 
+    if extensions is not None:
+        try:
+            content = extensions.process_result(identity, content, is_error)
+        except Exception as error:
+            is_error = True
+            content = [{"type": "text", "text": f"扩展处理工具结果失败：{error}"}]
     if on_event is not None:
         on_event({"type": "tool_execution_end", **identity, "is_error": is_error})
     return {"role": "tool_result", **identity, "content": content, "is_error": is_error}
@@ -91,6 +104,7 @@ async def run_agent(
     get_follow_up_message: Callable[[], dict | None] | None = None,
     context_budget: ContextBudget | None = None,
     compact_context: Callable[[list[dict], int], Awaitable[list[dict] | None]] | None = None,
+    extensions: ExtensionAPI | None = None,
 ):
     history = copy.deepcopy(messages)
     definitions_by_name = {
@@ -145,7 +159,7 @@ async def run_agent(
 
             async def execute(call):
                 return await execute_tool_call(
-                    call, tools, definitions_by_name, on_event=on_event, truncated=truncated,
+                    call, tools, definitions_by_name, on_event=on_event, truncated=truncated, extensions=extensions,
                 )
 
             if truncated or tool_execution == "sequential":

@@ -13,15 +13,17 @@ from water_agent.modes.json_mode import run_json_mode
 from water_agent.modes.print_mode import run_print_mode
 from water_agent.modes.rpc_mode import run_rpc_mode
 from water_agent.modes.streaming import write_stdout
+from water_agent.prompt_templates import discover_prompt_templates
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
     build_system_prompt,
+    expand_user_input,
     load_project_context_files,
     load_system_prompt_files,
     process_file_arguments,
 )
 from water_agent.session_store import SessionInfo, SessionStore, session_directory
-from water_agent.skills import discover_skills, expand_skill_command
+from water_agent.skills import discover_skills
 
 
 def select_session(sessions: list[SessionInfo]) -> SessionInfo | None:
@@ -86,7 +88,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
              "/model 查看或切换模型，/tree 查看并切换分支，/fork 复制所选节点之前的历史，"
              "/compact [--keep N] [摘要重点] 手动压缩，默认保留约 20000 个 token，"
-             "/skills 查看技能，/skill:名称 [请求] 加载技能，"
+             "/skills 查看技能，/skill:名称 [请求] 加载技能，/prompts 查看提示词模板，"
              "/new 重置，/exit 退出",
     )
     parser.add_argument(
@@ -150,14 +152,22 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         help="跳过 AGENTS.md、CLAUDE.md 等目录说明，保留基础和追加提示词",
     )
     parser.add_argument("--no-skills", action="store_true", help="本次不发现用户和项目技能")
+    parser.add_argument(
+        "-e", "--extension", action="append", type=Path, metavar="FILE.py",
+        help="在进程内运行指定的可信 Python 扩展，可重复指定，路径相对工作区",
+    )
+    templates = parser.add_mutually_exclusive_group()
+    templates.add_argument("--prompt-template", action="append", type=Path, metavar="PATH",
+                           help="额外加载指定的 Markdown 模板文件或目录，可重复使用")
+    templates.add_argument("--no-prompt-templates", "-np", action="store_true", help="本次禁用提示词模板")
     trust = parser.add_mutually_exclusive_group()
     trust.add_argument(
         "--approve", dest="trust_override", action="store_const", const=True,
-        help="仅本次允许加载项目配置、项目系统提示词和项目技能",
+        help="仅本次允许加载项目配置、系统提示词、技能和提示词模板",
     )
     trust.add_argument(
         "--no-approve", dest="trust_override", action="store_const", const=False,
-        help="仅本次跳过项目配置、项目系统提示词和项目技能的自动加载",
+        help="仅本次跳过项目配置、系统提示词、技能和提示词模板的自动加载",
     )
     parser.add_argument("attachments", nargs="*", metavar="@FILE")
     group = parser.add_mutually_exclusive_group()
@@ -258,12 +268,19 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         )
         context_files = [] if args.no_context_files else load_project_context_files(cwd, user_dir)
         system_prompt = build_system_prompt(base, append, context_files)
+
+        def warn(message: str) -> None:
+            print(message, file=sys.stderr)
+
         skills = {} if args.no_skills else discover_skills(
-            cwd, user_dir=user_dir, project_trusted=trusted, warn=lambda message: print(message, file=sys.stderr),
+            cwd, user_dir=user_dir, project_trusted=trusted, warn=warn,
         )
-        # 文本附件会在提问前插入文件块，先展开原始提示词中的技能命令。
+        prompt_templates = {} if args.no_prompt_templates else discover_prompt_templates(
+            cwd, user_dir=user_dir, project_trusted=trusted, paths=args.prompt_template, warn=warn,
+        )
+        # 文本附件会在提问前插入文件块，先展开原始提示词中的命令。
         if file_text and args.prompt:
-            args.prompt = expand_skill_command(args.prompt, skills)
+            args.prompt = expand_user_input(args.prompt, skills, prompt_templates)
 
     except (ValueError, OSError, RuntimeError) as error:
         print(str(error), file=sys.stderr)
@@ -276,7 +293,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         model_inputs.setdefault(model_name, ["text"])
     if initial_store is not None and args.model is None and initial_store.model_name is not None:
         saved = initial_store.model_name
-        if saved not in model_inputs:
+        if saved not in model_inputs and not ("::" in saved and args.extension):
             print(f"历史模型 {saved} 不在当前候选列表，请用 --model 显式指定模型", file=sys.stderr)
             return 1
         model_name = saved
@@ -306,6 +323,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "enabled_tools": settings.get("enabled_tools"),
         "system_prompt": system_prompt,
         "skills": skills,
+        "prompt_templates": prompt_templates,
+        "extensions": args.extension,
     }
 
     stream = (args.interactive or args.mode in ("json", "rpc")) if args.stream is None else args.stream

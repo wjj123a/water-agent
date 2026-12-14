@@ -7,7 +7,7 @@ from html import escape
 from pathlib import Path
 from typing import BinaryIO
 
-import yaml  # type: ignore[import-untyped]
+from water_agent.frontmatter import read_frontmatter
 
 
 @dataclass(frozen=True)
@@ -18,30 +18,8 @@ class Skill:
     disable_model_invocation: bool = False
 
 
-def _read_header(file: BinaryIO) -> dict:
-    # 只解码文件头。缺少结束标记时也不把整份大文件当成 YAML。
-    limit = 64 * 1024
-    if file.readline(limit + 1).decode("utf-8-sig").strip() != "---":
-        raise ValueError("缺少 YAML 文件头")
-    header = bytearray()
-    while True:
-        line = file.readline(limit - len(header) + 1)
-        if not line or len(header) + len(line) > limit:
-            raise ValueError("YAML 文件头未结束或超过 64 KiB")
-        if line.rstrip() == b"---":
-            break
-        header.extend(line)
-    try:
-        data = yaml.safe_load(header.decode("utf-8"))
-    except (yaml.YAMLError, RecursionError) as error:
-        raise ValueError("无法解析 YAML 文件头") from error
-    if not isinstance(data, dict):
-        raise ValueError("技能文件头必须是键值映射")
-    return data
-
-
 def _metadata(path: Path, file: BinaryIO) -> Skill:
-    data = _read_header(file)
+    data = read_frontmatter(file, required=True)
     name = data.get("name", path.parent.name)
     description = data.get("description")
     disabled = data.get("disable-model-invocation", False)
