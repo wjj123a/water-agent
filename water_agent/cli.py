@@ -17,6 +17,7 @@ from water_agent.modes.streaming import write_stdout
 from water_agent.packages import PackageResources, discover_packages, package_specs
 from water_agent.prompt_templates import discover_prompt_templates
 from water_agent.providers.model_registry import parse_models
+from water_agent.providers.clients import known_provider
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
     build_system_prompt,
@@ -65,8 +66,8 @@ async def start_interactive(
     themes: dict[str, Theme] | None = None, theme_name: str = "system", **session_options,
 ) -> None:
     write_chunk = write_stdout if stream else None
-    async with create_session(model_name, **session_options) as session:
-        tty = sys.stdin.isatty() and sys.stdout.isatty()
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    async with create_session(model_name, allow_login=tty, **session_options) as session:
         color = terminal_colors_enabled(tty)
         interact = partial(run_interactive, session, write_chunk=write_chunk, packages=packages,
                            themes=themes, theme_name=theme_name, color=color)
@@ -336,7 +337,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         model_inputs.setdefault(model_name, ["text"])
     if initial_store is not None and args.model is None and initial_store.model_name is not None:
         saved = initial_store.model_name
-        known = saved in models if models is not None else saved in model_inputs or ("::" in saved and bool(extensions))
+        qualified = "::" in saved and (known_provider(saved.partition("::")[0]) or bool(extensions))
+        known = saved in models if models is not None else saved in model_inputs or qualified
         if not known:
             print(f"历史模型 {saved} 不在当前候选列表，请用 --model 显式指定模型", file=sys.stderr)
             return 1

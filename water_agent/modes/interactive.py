@@ -19,6 +19,34 @@ from water_agent.themes import SYSTEM, Theme
 Reader = Callable[[str], str | Awaitable[str]]
 
 
+async def _read_secret(prompt: str) -> str:
+    if not sys.stdin.isatty():
+        raise RuntimeError("请输入交互终端进行登录，不能从管道读取密钥")
+    from prompt_toolkit import PromptSession
+
+    # 独立的密码输入会话，不复用普通命令的历史记录。
+    return await PromptSession[str]().prompt_async(prompt, is_password=True)
+
+
+async def _auth_command(session: AgentSession, command: str, read_secret: Callable[[str], Awaitable[str]],
+                        notify: Callable[[str], None]) -> None:
+    auth = session.credentials
+    if auth is None:
+        raise ValueError("当前会话没有配置凭据管理")
+    action, *args = command.split()
+    if len(args) > 1:
+        raise ValueError(f"用法：{action} [提供方]，不要在命令行输入密钥")
+    spec = session.model_spec
+    provider = args[0] if args else (spec.provider if spec else "")
+    if action == "/login":
+        notify("登录凭据将以明文保存到用户目录的 auth.json。")
+        await auth.login(provider, read_secret=read_secret, notify=notify)
+        notify(f"已保存 {provider} 的本地凭据。")
+    else:
+        await auth.logout(provider)
+        notify(f"已删除 {provider} 的本地凭据。环境变量和临时凭据仍可能生效。")
+
+
 def _parse_compact(command: str) -> tuple[int, str | None]:
     """解析 /compact [--keep N] [摘要重点]。"""
     parts = command.split(maxsplit=1)
@@ -59,6 +87,7 @@ async def run_interactive(
     session: AgentSession,
     *,
     read_line: Reader = input,
+    read_secret: Callable[[str], Awaitable[str]] = _read_secret,
     write_line: Callable[[str], None] = write_stdout_line,
     write_chunk: Callable[[str], None] | None = None,
     packages: PackageResources | None = None,
@@ -214,6 +243,17 @@ async def run_interactive(
                 continue
             if not command:
                 continue
+            if command.split(maxsplit=1)[0] in ("/login", "/logout"):
+                if running is not None:
+                    notify("请等待当前任务结束或先输入 /cancel。")
+                    continue
+                try:
+                    await _auth_command(session, command, read_secret, notify)
+                except (EOFError, KeyboardInterrupt):
+                    notify("已取消登录。")
+                except (ValueError, RuntimeError, OSError) as error:
+                    notify(f"凭据操作失败：{error}", "error")
+                continue
             if command == "/packages":
                 if packages is None or not (packages.active or packages.disabled):
                     notify("当前没有配置资源包。")
@@ -290,7 +330,7 @@ async def run_interactive(
                     notify("已开始新会话。")
                 else:
                     try:
-                        session.set_model(parts[1])
+                        await session.switch_model(parts[1])
                     except (ValueError, RuntimeError, OSError) as error:
                         notify(f"错误：{error}")
                     else:

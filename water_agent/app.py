@@ -14,10 +14,10 @@ from water_agent.prompt_templates import PromptTemplate
 from water_agent.providers.model_registry import (
     CHAT_API, ModelRegistry, ModelSpec, RegisteredModel, normalize_model_input, parse_models, require_image_input,
 )
-from water_agent.providers.openai_chat import OpenAIChatModel
-from water_agent.providers.openai_client import AGNES_CN_BASE_URL, create_openai_client
-from water_agent.providers.protocols import ProtocolModel
-from water_agent.providers.protocols.transport import PROVIDERS, create_native_model, openai_transport
+from water_agent.providers.auth import CredentialResolver
+from water_agent.providers.clients import ProviderClients, known_provider
+from water_agent.providers.openai_client import AGNES_CN_BASE_URL
+from water_agent.providers.protocols.transport import PROVIDERS
 from water_agent.session_store import SessionStore, build_session_context
 from water_agent.skills import Skill
 from water_agent.tools.registry import create_workspace_tools
@@ -28,6 +28,8 @@ async def create_session(
     model_name: str,
     *,
     client_factory,
+    credentials: CredentialResolver | None = None,
+    allow_login: bool = False,
     base_url: str | None = None,
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
@@ -72,7 +74,8 @@ async def create_session(
 
         registry = ModelRegistry()
         candidates = dict.fromkeys([model_name, *(model_inputs or {})])
-        client = None
+        credentials = credentials or CredentialResolver()
+        clients = ProviderClients(stack, credentials, client_factory, tool_definitions, base_url)
 
         def describe(name: str) -> ModelSpec:
             if catalog is not None:
@@ -83,7 +86,9 @@ async def create_session(
                 provider, separator, local_name = name.partition("::")
                 if not separator:
                     provider, local_name = default_provider, name
-                if name not in candidates and not (api and provider in api.providers):
+                if name not in candidates and not (api and provider in api.providers) and not (
+                    separator and known_provider(provider)
+                ):
                     raise ValueError(f"未知模型 {name}，可选模型：{', '.join(candidates)}")
                 if provider in ("openai", "agnes"):
                     protocol = CHAT_API
@@ -96,48 +101,31 @@ async def create_session(
                 spec = replace(spec, input_types=normalize_model_input(model_inputs[name]))
             return spec
 
-        def resolve_model(name: str, require_images: bool) -> RegisteredModel:
-            nonlocal client
+        def resolve_model(name: str, require_images: bool, *, startup: bool = False) -> RegisteredModel:
             spec = describe(name)
             if require_images:
                 require_image_input(name, spec.input_types)
             provider, local_name = spec.provider, spec.model_id
+            if spec.api != "custom" or provider in ("openai", "agnes"):
+                return clients.select(spec, allow_login=startup and allow_login)
             if not registry.contains(provider, local_name, api=spec.api):
-                adapter: Callable
-                if provider in ("openai", "agnes"):
-                    if spec.api not in (CHAT_API, "openai-responses"):
-                        raise ValueError(f"模型 {name} 暂不支持协议 {spec.api}")
-                    if provider != default_provider:
-                        raise ValueError(f"模型 {name} 的提供方 {provider} 与当前服务 {default_provider} 不匹配")
-                    if client is None:
-                        client = create_openai_client(client_factory, base_url=base_url)
-                        stack.push_async_callback(client.close)
-                    if spec.api == CHAT_API:
-                        adapter = OpenAIChatModel(client, local_name, tool_definitions=tool_definitions)
-                    else:
-                        adapter = ProtocolModel(spec, openai_transport(client), tool_definitions=tool_definitions)
-                elif spec.api != "custom":
-                    adapter = create_native_model(spec, tool_definitions, stack)
-                else:
-                    if api is None or provider not in api.providers:
-                        raise ValueError(f"未注册的模型提供方 {provider}，模型 {name}")
-                    adapter = api.providers[provider](local_name, deepcopy(tool_definitions))
-                    close_adapter = getattr(adapter, "aclose", None)
-                    if callable(close_adapter):
-                        stack.push_async_callback(close_adapter)
+                if api is None or provider not in api.providers:
+                    raise ValueError(f"未注册的模型提供方 {provider}，模型 {name}")
+                adapter = api.providers[provider](local_name, deepcopy(tool_definitions))
+                close_adapter = getattr(adapter, "aclose", None)
+                if callable(close_adapter):
+                    stack.push_async_callback(close_adapter)
                 registry.register_spec(spec, adapter)
-            # 别名共享连接，但图片能力和输出上限应取当前选择的描述。
             adapter = registry.get_model(provider, local_name, api=spec.api)
-            if isinstance(adapter, ProtocolModel) and adapter.spec != spec:
-                adapter = ProtocolModel(spec, adapter.send, tool_definitions=adapter.tools)
             return RegisteredModel(spec, adapter)
 
         if initial_store is not None and not needs_images:
             context = build_session_context(initial_store.get_branch())
             needs_images = has_images(row["message"] for row in context.replay_entries())
         session = AgentSession(
-            resolve_model(model_name, needs_images),
+            resolve_model(model_name, needs_images, startup=True),
             tools,
+            credentials=credentials,
             model_name=model_name,
             resolve_model=resolve_model,
             system_prompt=system_prompt,
@@ -164,6 +152,7 @@ async def run_prompt(
     model_name: str,
     *,
     client_factory,
+    credentials: CredentialResolver | None = None,
     base_url: str | None = None,
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
@@ -195,6 +184,7 @@ async def run_prompt(
     async with create_session(
         model_name,
         client_factory=client_factory,
+        credentials=credentials,
         base_url=base_url,
         cwd=cwd,
         enabled_tools=enabled_tools,

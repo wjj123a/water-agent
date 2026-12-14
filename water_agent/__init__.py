@@ -5,6 +5,7 @@ from water_agent.compaction import ContextBudget, ContextBudgetExceeded, Summary
 from water_agent.extensions import ExtensionAPI
 from water_agent.mcp import McpServer, load_mcp_config
 from water_agent.prompt_templates import PromptTemplate, discover_prompt_templates, expand_prompt_template
+from water_agent.providers.auth import ApiKeyCredential, AuthStorage, CredentialResolver, OAuthCredential
 from water_agent.providers.model_registry import ModelSpec
 from water_agent.sdk import Agent, create_agent
 from water_agent.skills import Skill, discover_skills, load_skill_body
@@ -15,4 +16,5 @@ __all__ = [
     "Skill", "discover_skills", "load_skill_body",
     "PromptTemplate", "discover_prompt_templates", "expand_prompt_template",
     "ExtensionAPI", "McpServer", "load_mcp_config", "report_tool_progress", "ModelSpec",
+    "ApiKeyCredential", "AuthStorage", "CredentialResolver", "OAuthCredential",
 ]

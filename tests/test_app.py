@@ -112,7 +112,9 @@ class RunPromptImageTests(unittest.IsolatedAsyncioTestCase):
         model = AsyncMock(return_value={
             "role": "assistant", "content": [{"type": "text", "text": "完成"}], "stop_reason": "stop",
         })
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}), patch("water_agent.app.OpenAIChatModel", return_value=model):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fake-key"}), patch(
+            "water_agent.providers.clients.OpenAIChatModel", return_value=model,
+        ):
             history = await run_prompt(
                 "看图", "test-model", client_factory=Mock(return_value=client),
                 system_prompt="简短回答", images=images,

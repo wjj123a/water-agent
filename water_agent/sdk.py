@@ -19,6 +19,7 @@ from water_agent.extensions import ExtensionSource
 from water_agent.mcp import McpServer
 from water_agent.mcp_context import McpContext
 from water_agent.prompt_templates import PromptTemplate
+from water_agent.providers.auth import CredentialResolver
 from water_agent.providers.model_registry import ModelSpec, require_image_input
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.session_store import SessionStore, session_directory
@@ -105,6 +106,10 @@ class Agent:
 
         return await self._run(submit)
 
+    async def set_model(self, name: str) -> None:
+        """切换当前会话的模型，失败时保留原选择。"""
+        await self._run(lambda: self._session.switch_model(name))
+
     async def compact(
         self, *, keep_recent_tokens: int = 20_000, custom_instructions: str | None = None,
     ) -> str | None:
@@ -133,6 +138,7 @@ async def create_agent(
     model_name: str | None = None,
     *,
     agnes: bool = False,
+    credentials: CredentialResolver | None = None,
     base_url: str | None = None,
     cwd: str | Path | None = None,
     enabled_tools: list[str] | None = None,
@@ -170,7 +176,7 @@ async def create_agent(
 
     # 会话仅记录模型名。即使恢复了模型名，也要沿用调用方选定的服务地址。
     settings = {}
-    if not agnes and (model_name is None or models is None):
+    if model_name is None or models is None:
         configured = load_settings(workspace, {}, user_dir=user_dir)
         # 显式传入别名也要查目录。未配置目录的旧调用仍由调用方指定服务。
         if model_name is None or configured.get("models") is not None:
@@ -199,6 +205,7 @@ async def create_agent(
 
     async with create_session(
         model_name, client_factory=client_factory, base_url=base_url, cwd=workspace,
+        credentials=credentials,
         enabled_tools=enabled_tools or [], system_prompt=system_prompt,
         tool_execution=tool_execution,
         store_factory=new_store if persist else None, initial_store=initial,

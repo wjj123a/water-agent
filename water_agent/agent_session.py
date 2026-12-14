@@ -15,6 +15,7 @@ from water_agent.compaction import (
 from water_agent.prompt_templates import PromptTemplate
 from water_agent.extensions import ExtensionAPI
 from water_agent.mcp_context import McpContext, is_mcp_command
+from water_agent.providers.auth import CredentialResolver
 from water_agent.providers.model_registry import ModelSpec, RegisteredModel, require_image_input
 from water_agent.resources import expand_user_input
 from water_agent.session_store import SessionContext, SessionStore, build_session_context
@@ -28,6 +29,7 @@ class AgentSession:
         tools,
         *,
         model_name: str | None = None,
+        credentials: CredentialResolver | None = None,
         resolve_model: Callable[[str, bool], Callable[..., Awaitable[dict]]] | None = None,
         system_prompt: str | None = None,
         tool_definitions: list[dict] | None = None,
@@ -43,6 +45,7 @@ class AgentSession:
     ):
         self.model = model
         self.model_name = model_name
+        self.credentials = credentials
         self._resolve_model = resolve_model
         self.tools = tools
         self.tool_definitions = tool_definitions
@@ -74,6 +77,9 @@ class AgentSession:
             self.messages.extend(initial_store.recovery_results())
 
     def _user_message(self, text: str, images: list[dict[str, str]] | None = None) -> dict:
+        parts = text.split(maxsplit=1)
+        if parts and parts[0] in ("/login", "/logout"):
+            raise ValueError("登录和退出仅可在交互终端执行，请勿在消息中输入密钥")
         if is_mcp_command(text):
             raise ValueError("MCP 命令需要在会话空闲时执行")
         if self.extensions and self.extensions.command_for(text):
@@ -121,6 +127,15 @@ class AgentSession:
         if budget.context_window > window:
             return replace(budget, context_window=window)
         return budget
+
+    async def switch_model(self, name: str) -> None:
+        """交互和 SDK 切换前先完成可能需要网络的授权，失败时不提交模型选择。"""
+        if not self._running and self._resolve_model and self.credentials and name.strip() != self.model_name:
+            target = self._resolve_model(name.strip(), self.requires_images)
+            if isinstance(target, RegisteredModel) and target.spec.api != "custom":
+                self._budget_for(target)
+                await self.credentials.resolve(target.spec.provider)
+        self.set_model(name)
 
     def set_model(self, name: str) -> None:
         if self._running:
