@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import os
 import sys
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
@@ -10,7 +11,8 @@ from water_agent.app import create_session, run_prompt
 from water_agent.compaction import ContextBudget
 from water_agent.config import load_settings, load_trust_file, resolve_project_trust
 from water_agent.modes.interactive import run_interactive
-from water_agent.modes.streaming import TextStreamPrinter, write_stdout
+from water_agent.modes.print_mode import run_print_mode
+from water_agent.modes.streaming import write_stdout
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
 from water_agent.resources import (
     build_system_prompt,
@@ -79,6 +81,11 @@ async def start_interactive(model_name: str, *, stream: bool = True, **session_o
 def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m water_agent")
     parser.add_argument("prompt", nargs="?", help="单次提问的提示词")
+    parser.add_argument(
+        "--print", "-p", dest="print_mode", action="store_true",
+        help="运行一条任务，打印回答后退出。未提供提示词时可从标准输入读取。",
+    )
+    parser.add_argument("--mode", choices=("text",), help="单次输出格式，默认 text")
     parser.add_argument(
         "--interactive", action="store_true",
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
@@ -194,6 +201,19 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     if args.resume and args.no_session:
         parser.error("--resume 不能与 --no-session 同时使用")
+    explicit_print = args.print_mode or args.mode == "text"
+    if explicit_print and args.interactive:
+        parser.error("打印模式不能与 --interactive 同时使用")
+    if explicit_print and args.prompt is None:
+        if args.resume:
+            parser.error("打印模式使用 --resume 时请提供 prompt，标准输入用于选择会话")
+        if not sys.stdin.isatty():
+            try:
+                args.prompt = sys.stdin.read()
+            except (OSError, ValueError) as error:
+                parser.error(f"读取标准输入失败：{error}")
+            if not args.prompt.strip():
+                parser.error("打印模式需要非空 prompt 或管道输入")
     if args.resume and args.prompt is None:
         args.interactive = True
 
@@ -290,28 +310,15 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
         assert args.prompt is not None  # 单次模式已在参数解析后检查提示词
         model_input = model_inputs.get(model_name, ["text"])
-        history = asyncio.run(
-            run_prompt(
-                file_text + args.prompt,
-                model_name,
-                images=images,
-                model_input=model_input,
-                on_event=TextStreamPrinter(write_stdout) if stream else None,
-                **session_options,
-            )
+        submit = partial(
+            run_prompt,
+            file_text + args.prompt,
+            model_name,
+            images=images,
+            model_input=model_input,
+            **session_options,
         )
+        return asyncio.run(run_print_mode(submit, stream=stream))
     except (RuntimeError, ValueError, OSError) as error:
         print(str(error), file=sys.stderr)
         return 1
-
-    reply = history[-1]
-    if reply.get("stop_reason") in ("error", "aborted"):
-        print(reply.get("error_message") or "模型请求失败或中止", file=sys.stderr)
-        return 1
-
-    if not stream:
-        text = "".join(
-            block["text"] for block in reply["content"] if block["type"] == "text"
-        )
-        print(text)
-    return 0
