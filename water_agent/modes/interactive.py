@@ -6,6 +6,7 @@ import sys
 from collections.abc import Awaitable, Callable
 
 from water_agent.agent_session import AgentSession
+from water_agent.mcp_context import is_mcp_command
 from water_agent.modes.events import EventDispatcher
 from water_agent.modes.streaming import TextStreamPrinter, ToolStatusPrinter, write_stdout_line
 from water_agent.modes.tree import build_tree_rows
@@ -263,6 +264,9 @@ async def run_interactive(
                     notify(f"技能加载失败：{error}")
                     continue
 
+            if running is not None and is_mcp_command(text):
+                notify("MCP 命令需要在会话空闲时执行。")
+                continue
             if running is not None and session.extensions and session.extensions.command_for(text):
                 notify("扩展命令需要在会话空闲时执行。")
                 continue

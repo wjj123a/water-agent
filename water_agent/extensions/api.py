@@ -31,13 +31,16 @@ class ExtensionAPI:
     def __init__(self, cwd: Path):
         self.cwd = cwd
         self.tools: dict[str, tuple[dict, Tool]] = {}
+        self.validators: dict[str, Callable[[object], dict]] = {}
         self.commands: dict[str, Command] = {}
         self.providers: dict[str, Provider] = {}
         self._handlers: dict[str, dict[object, Handler]] = {}
         self._resources = ExitStack()
         self._session: ExitStack | None = None
 
-    def register_tool(self, definition: dict, execute: Tool) -> None:
+    def register_tool(
+        self, definition: dict, execute: Tool, *, validator: Callable[[object], dict] | None = None,
+    ) -> None:
         name = definition.get("name", "")
         _check_registration(name, execute, self.tools)
         if name in BUILTIN_TOOL_NAMES:
@@ -46,6 +49,8 @@ class ExtensionAPI:
         if not isinstance(params, dict) or params.get("type") != "object":
             raise ValueError(f"{name} 需要 object 类型的 parameters")
         self.tools[name] = deepcopy(definition), execute
+        if validator is not None:
+            self.validators[name] = validator
 
     def register_command(self, name: str, handler: Command) -> None:
         _check_registration(name, handler, self.commands)
@@ -107,6 +112,7 @@ class ExtensionAPI:
             self._handlers.clear()
             self.commands.clear()
             self.tools.clear()
+            self.validators.clear()
             self.providers.clear()
 
     def check_call(self, identity: dict, arguments: dict) -> None:

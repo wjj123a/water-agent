@@ -15,6 +15,8 @@ from water_agent.app import create_session
 from water_agent.compaction import ContextBudget
 from water_agent.config import load_settings
 from water_agent.extensions import ExtensionSource
+from water_agent.mcp import McpServer
+from water_agent.mcp_context import McpContext
 from water_agent.prompt_templates import PromptTemplate
 from water_agent.providers.model_registry import require_image_input
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
@@ -38,6 +40,14 @@ class Agent:
     @property
     def session_file(self) -> Path | None:
         return self._session.session_file
+
+    @property
+    def mcp(self) -> McpContext:
+        """直接预览服务数据，不请求模型或修改历史。"""
+        self._check_open()
+        if self._session.mcp is None:
+            raise ValueError("未配置 MCP 服务")
+        return self._session.mcp
 
     @property
     def messages(self) -> list[dict]:
@@ -141,6 +151,7 @@ async def create_agent(
     skills: dict[str, Skill] | None = None,
     prompt_templates: dict[str, PromptTemplate] | None = None,
     extensions: list[ExtensionSource] | None = None,
+    mcp_servers: dict[str, McpServer] | None = None,
     client_factory: Callable[..., Any] | None = None,
 ) -> AsyncIterator[Agent]:
     """创建可复用的异步 Agent。默认保存会话，工作区工具需要显式列出。"""
@@ -187,7 +198,7 @@ async def create_agent(
         enabled_tools=enabled_tools or [], system_prompt=system_prompt,
         store_factory=new_store if persist else None, initial_store=initial,
         context_budget=context_budget, model_inputs=model_inputs, skills=skills, prompt_templates=prompt_templates,
-        extensions=extensions,
+        extensions=extensions, mcp_servers=mcp_servers,
     ) as session:
         agent = Agent(session, tuple((model_inputs or {}).get(model_name, ["text"])))
         try:

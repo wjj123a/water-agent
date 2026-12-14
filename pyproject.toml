@@ -3,11 +3,14 @@ name = "water-agent"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "jsonschema>=4.20,<5",
+    "mcp>=1.24,<2",
     "mypy>=1.11",
     "openai>=3.66.0",
     "pillow>=12.0",
     "prompt-toolkit>=3.0.48,<4",
     "pyyaml>=6.0.2,<7",
+    "referencing>=0.35,<1",
 ]
 
 [build-system]
@@ -16,3 +19,8 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-root = ""
+
+[dependency-groups]
+dev = [
+    "types-jsonschema>=4.26.0.20261006",
+]

@@ -6,6 +6,7 @@ from pathlib import Path
 from water_agent.agent_session import AgentSession
 from water_agent.compaction import ContextBudget
 from water_agent.extensions import ExtensionAPI, ExtensionSource, load_extensions
+from water_agent.mcp import McpServer, connect_mcp
 from water_agent.prompt_templates import PromptTemplate
 from water_agent.providers.model_registry import (
     ModelRegistry,
@@ -35,14 +36,18 @@ async def create_session(
     skills: dict[str, Skill] | None = None,
     prompt_templates: dict[str, PromptTemplate] | None = None,
     extensions: list[ExtensionSource] | None = None,
+    mcp_servers: dict[str, McpServer] | None = None,
 ) -> AsyncIterator[AgentSession]:
 
     async with AsyncExitStack() as stack:
         api = None
-        if extensions:
+        mcp = None
+        if extensions or mcp_servers:
             api = ExtensionAPI(Path(cwd or Path.cwd()).resolve())
             stack.callback(api.close)
-            load_extensions(api, extensions)
+            load_extensions(api, extensions or [])
+            if mcp_servers:
+                mcp = await stack.enter_async_context(connect_mcp(api, mcp_servers, enabled_tools))
         tools = {}
         tool_definitions: list[dict] = []
 
@@ -99,6 +104,7 @@ async def create_session(
             skills=skills,
             prompt_templates=prompt_templates,
             extensions=api,
+            mcp=mcp,
         )
 
         if session.requires_images:
@@ -128,6 +134,7 @@ async def run_prompt(
     skills: dict[str, Skill] | None = None,
     prompt_templates: dict[str, PromptTemplate] | None = None,
     extensions: list[ExtensionSource] | None = None,
+    mcp_servers: dict[str, McpServer] | None = None,
 ) -> list[dict]:
 
     model_inputs = None
@@ -152,6 +159,7 @@ async def run_prompt(
         skills=skills,
         prompt_templates=prompt_templates,
         extensions=extensions,
+        mcp_servers=mcp_servers,
     ) as session:
 
         # JSON 的非流式模式仍需要工具和压缩事件，单独关闭文本增量。

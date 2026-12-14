@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from water_agent.frontmatter import read_frontmatter
+from water_agent.mcp_context import MCP_COMMANDS
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,7 @@ def substitute_args(content: str, args: list[str]) -> str:
 
 
 def is_reserved_command(name: str) -> bool:
-    return name in _RESERVED or name.startswith("skill:")
+    return name in _RESERVED or name in MCP_COMMANDS or name.startswith("skill:")
 
 
 def expand_prompt_template(text: str, templates: dict[str, PromptTemplate]) -> str:

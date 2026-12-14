@@ -11,6 +11,7 @@ from water_agent.compaction import (
 )
 from water_agent.prompt_templates import PromptTemplate
 from water_agent.extensions import ExtensionAPI
+from water_agent.mcp_context import McpContext, is_mcp_command
 from water_agent.resources import expand_user_input
 from water_agent.session_store import SessionContext, SessionStore, build_session_context
 from water_agent.skills import Skill, format_skills_for_prompt
@@ -32,6 +33,7 @@ class AgentSession:
         skills: dict[str, Skill] | None = None,
         prompt_templates: dict[str, PromptTemplate] | None = None,
         extensions: ExtensionAPI | None = None,
+        mcp: McpContext | None = None,
     ):
         self.model = model
         self.model_name = model_name
@@ -39,6 +41,7 @@ class AgentSession:
         self.tools = tools
         self.tool_definitions = tool_definitions
         self.context_budget = context_budget
+        self.mcp = mcp
         self.skills = dict(skills or {})
         self.prompt_templates = dict(prompt_templates or {})
         catalog = format_skills_for_prompt(self.skills) if "read" in tools else ""
@@ -60,6 +63,8 @@ class AgentSession:
             self._saved_count = len(self.messages)
 
     def _user_message(self, text: str, images: list[dict[str, str]] | None = None) -> dict:
+        if is_mcp_command(text):
+            raise ValueError("MCP 命令需要在会话空闲时执行")
         if self.extensions and self.extensions.command_for(text):
             raise ValueError("扩展命令需要在会话空闲时执行")
         text = expand_user_input(text, self.skills, self.prompt_templates)
@@ -301,19 +306,31 @@ class AgentSession:
             raise RuntimeError("当前会话正在处理上一条输入，请使用 steer() 或 follow_up() 排队")
 
         api = self.extensions
+        mcp_command = is_mcp_command(text)
+        mcp = self.mcp if mcp_command else None
+        if mcp_command and mcp is None:
+            raise ValueError("未配置 MCP 服务，请指定 --mcp-config 或 mcp_servers")
+        if mcp is not None and images:
+            raise ValueError("MCP 命令只接受文本参数")
+        expand_mcp = mcp is not None and text.split(maxsplit=1)[0] == "/mcp-prompt"
         command = api.command_for(text) if api else None
-        if command is not None:
+        if command is not None or (mcp is not None and not expand_mcp):
             if images:
                 raise ValueError("扩展命令只接受文本参数")
-            handler, args = command
             self._running = True
             try:
-                try:
-                    output = handler(args)
-                    if inspect.isawaitable(output):
-                        output = await output
-                except Exception as error:
-                    raise RuntimeError(f"扩展命令 {text.split(maxsplit=1)[0]} 执行失败（{type(error).__name__}）") from error
+                output: str | Awaitable[str]
+                if mcp is not None:
+                    output = await mcp.preview(text)
+                else:
+                    assert command is not None
+                    handler, args = command
+                    try:
+                        output = handler(args)
+                        if inspect.isawaitable(output):
+                            output = await output
+                    except Exception as error:
+                        raise RuntimeError(f"扩展命令 {text.split(maxsplit=1)[0]} 执行失败（{type(error).__name__}）") from error
                 if not isinstance(output, str):
                     raise ValueError("扩展命令必须返回文本")
                 if on_event is not None:
@@ -326,7 +343,6 @@ class AgentSession:
             finally:
                 self._running = False
 
-        user = self._user_message(text, images)
         budget = self.context_budget
         if api is not None:
             observer = on_event
@@ -355,10 +371,12 @@ class AgentSession:
         try:
             if api is not None:
                 api.emit({"type": "agent_start"})
+            # 外部模板可能包含多条示例对话，按原角色传递，不递归执行正文中的命令。
+            inputs = await mcp.expand(text) if mcp is not None else [self._user_message(text, images)]
             # 如果上一次写入失败，先补齐历史，避免重跑模型和工具。
             self._save_pending_messages()
             self.messages = await run_agent(
-                [*self.messages, user],
+                [*self.messages, *inputs],
                 self.model,
                 self.tools,
                 tool_definitions=self.tool_definitions,

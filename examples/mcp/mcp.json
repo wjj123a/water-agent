@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "math": {
+      "command": "python",
+      "args": ["examples/mcp/math_server.py"],
+      "timeout": 60
+    }
+  }
+}

@@ -32,7 +32,9 @@ async def execute_tool_call(
         try:
             arguments = call["arguments"]
             definition = definitions_by_name.get(name)
-            if definition is not None:
+            if extensions is not None and name in extensions.validators:
+                arguments = extensions.validators[name](arguments)
+            elif definition is not None:
                 arguments = validate_tool_arguments(definition, arguments)
 
             if extensions is not None:

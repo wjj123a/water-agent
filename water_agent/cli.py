@@ -8,6 +8,7 @@ from uuid import uuid4
 from water_agent.app import create_session, run_prompt
 from water_agent.compaction import ContextBudget
 from water_agent.config import load_settings, load_trust_file, resolve_project_trust
+from water_agent.mcp import load_mcp_config
 from water_agent.modes.interactive import run_interactive
 from water_agent.modes.json_mode import run_json_mode
 from water_agent.modes.print_mode import run_print_mode
@@ -156,6 +157,10 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "-e", "--extension", action="append", type=Path, metavar="FILE.py",
         help="在进程内运行指定的可信 Python 扩展，可重复指定，路径相对工作区",
     )
+    parser.add_argument(
+        "--mcp-config", type=Path, metavar="FILE",
+        help="加载指定的可信 MCP JSON 配置并启动本地 stdio 服务，路径相对工作区",
+    )
     templates = parser.add_mutually_exclusive_group()
     templates.add_argument("--prompt-template", action="append", type=Path, metavar="PATH",
                            help="额外加载指定的 Markdown 模板文件或目录，可重复使用")
@@ -260,6 +265,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             "enabled_tools": args.enabled_tools,
         }
         settings = load_settings(cwd, cli, project_trusted=trusted, user_dir=user_dir)
+        mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if args.mcp_config else None
         base, append = load_system_prompt_files(
             cwd, user_dir,
             project_trusted=trusted,
@@ -325,6 +331,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "skills": skills,
         "prompt_templates": prompt_templates,
         "extensions": args.extension,
+        "mcp_servers": mcp_servers,
     }
 
     stream = (args.interactive or args.mode in ("json", "rpc")) if args.stream is None else args.stream
