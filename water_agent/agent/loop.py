@@ -1,7 +1,8 @@
 import asyncio
 import copy
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
+from water_agent.compaction import ContextBudget, ContextBudgetExceeded, estimate_context_tokens, is_context_overflow
 from water_agent.tools.validation import validate_tool_arguments
 
 
@@ -47,26 +48,39 @@ async def execute_tool_call(
 
 async def _request_reply(
     model, history, on_event: Callable[[dict], None] | None, *, stream_text: bool,
-):
-    if on_event is None:
-        return await model(history)
+    recover_overflow: Callable[[], Awaitable[list[dict] | None]] | None = None,
+) -> tuple[list[dict], dict]:
+    """在同一次回答中最多恢复一次，已展示的流式内容不能重放。"""
+    emitted = False
 
     def emit_text(delta: str) -> None:
-        on_event({"type": "text_delta", "delta": delta})
+        nonlocal emitted
+        if on_event is not None:
+            emitted = emitted or bool(delta)
+            on_event({"type": "text_delta", "delta": delta})
+
+    async def request(messages: list[dict]) -> dict:
+        if stream_text and on_event is not None:
+            return await model(messages, on_text_delta=emit_text)
+        return await model(messages)
 
     end_event = {"type": "message_end"}
     try:
-        if stream_text:
-            return await model(history, on_text_delta=emit_text)
+        reply = await request(history)
+        if recover_overflow is not None and not emitted and not reply.get("content") and is_context_overflow(reply):
+            rebuilt = await recover_overflow()
+            if rebuilt is not None:
+                history = rebuilt
+                reply = await request(history)
 
-        reply = await model(history)
-        if reply.get("stop_reason") not in ("error", "aborted"):
+        if on_event is not None and not stream_text and reply.get("stop_reason") not in ("error", "aborted"):
             blocks = reply["content"]
             if not any(block["type"] == "tool_call" for block in blocks):
                 end_event["text"] = "".join(block["text"] for block in blocks if block["type"] == "text")
-        return reply
+        return history, reply
     finally:
-        on_event(end_event)
+        if on_event is not None:
+            on_event(end_event)
 
 
 async def run_agent(
@@ -75,6 +89,8 @@ async def run_agent(
     stream_text: bool = True,
     get_steering_message: Callable[[], dict | None] | None = None,
     get_follow_up_message: Callable[[], dict | None] | None = None,
+    context_budget: ContextBudget | None = None,
+    compact_context: Callable[[list[dict], int], Awaitable[list[dict] | None]] | None = None,
 ):
     history = copy.deepcopy(messages)
     definitions_by_name = {
@@ -82,11 +98,44 @@ async def run_agent(
         for definition in (tool_definitions or [])
     }
     pending = get_steering_message() if get_steering_message is not None else None
+    completed_count = 0
+
+    async def recover_overflow() -> list[dict] | None:
+        if context_budget is None or compact_context is None:
+            return None
+        if on_event is not None:
+            on_event({"type": "context_overflow"})
+        rebuilt = await compact_context(history, completed_count)
+        if rebuilt is not None:
+            estimate = estimate_context_tokens(rebuilt, tool_definitions=tool_definitions)
+            if context_budget.exceeded(estimate.tokens):
+                raise ContextBudgetExceeded(estimate, context_budget, None)
+        return rebuilt
+
     while True:
         if pending is not None:
             history.append(pending)
 
-        reply = await _request_reply(model, history, on_event, stream_text=stream_text)
+        # 每次请求都检查，包括工具回填和排队输入之后的请求。
+        can_compact = context_budget is not None and context_budget.auto_compact and compact_context is not None
+        if context_budget is not None:
+            estimate = estimate_context_tokens(history, tool_definitions=tool_definitions)
+            if context_budget.exceeded(estimate.tokens) and can_compact and compact_context is not None:
+                # 每次待发请求最多尝试一次。原地续跑，避免重新执行前面的工具。
+                rebuilt = await compact_context(history, completed_count)
+                can_compact = False
+                if rebuilt is not None:
+                    history = rebuilt
+                    completed_count = 0  # 重建时已由会话层保存完整步骤
+                    estimate = estimate_context_tokens(history, tool_definitions=tool_definitions)
+            if context_budget.exceeded(estimate.tokens):
+                completed = history[:completed_count] if completed_count else None
+                raise ContextBudgetExceeded(estimate, context_budget, completed)
+
+        history, reply = await _request_reply(
+            model, history, on_event, stream_text=stream_text,
+            recover_overflow=recover_overflow if can_compact else None,
+        )
         history.append(reply)
         if reply.get("stop_reason") in ("error", "aborted"):
             return history
@@ -107,7 +156,8 @@ async def run_agent(
                 raise ValueError(f"未知的工具执行方式：{tool_execution}")
             history.extend(results)
 
-        # 先回填整批工具结果，再取一条引导消息。
+        # 记录已完成的边界，下一条尚未发送的排队消息不能作为历史保存。
+        completed_count = len(history)
         pending = get_steering_message() if get_steering_message is not None else None
         if calls or pending is not None:
             continue

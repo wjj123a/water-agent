@@ -31,7 +31,10 @@ def build_tree_rows(tree: list[dict], leaf_id: str | None) -> list[tuple[str, st
         node, prefix, connector = stack.pop()
         entry = node["entry"]
         marker = " ← 当前" if entry["id"] == leaf_id else ""
-        label = _summary(entry["message"])
+        if entry.get("type") == "compaction":
+            label = f"压缩摘要（压缩前 {entry['tokens_before']} tokens）"
+        else:
+            label = _summary(entry["message"])
         rows.append((entry["id"], f"{prefix}{connector}{label}{marker}"))
 
         if connector:

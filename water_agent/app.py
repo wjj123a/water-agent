@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from water_agent.agent_session import AgentSession
+from water_agent.compaction import ContextBudget
 from water_agent.providers.model_registry import (
     ModelRegistry,
     normalize_model_input,
@@ -26,6 +27,7 @@ async def create_session(
     store_factory: Callable[[], SessionStore] | None = None,
     initial_store: SessionStore | None = None,
     model_inputs: dict[str, list[str]] | None = None,
+    context_budget: ContextBudget | None = None,
 ) -> AsyncIterator[AgentSession]:
 
     client = create_openai_client(
@@ -62,6 +64,7 @@ async def create_session(
             system_prompt=system_prompt,
             store_factory=store_factory,
             initial_store=initial_store,
+            context_budget=context_budget,
             tool_definitions=tool_definitions,
         )
 
@@ -87,6 +90,7 @@ async def run_prompt(
     images: list[dict[str, str]] | None = None,
     model_input: list[str] | tuple[str, ...] | None = None,
     on_event: Callable[[dict], None] | None = None,
+    context_budget: ContextBudget | None = None,
 ) -> list[dict]:
 
     model_inputs = None
@@ -107,6 +111,7 @@ async def run_prompt(
         store_factory=store_factory,
         initial_store=initial_store,
         model_inputs=model_inputs,
+        context_budget=context_budget,
     ) as session:
 
         return await session.prompt(

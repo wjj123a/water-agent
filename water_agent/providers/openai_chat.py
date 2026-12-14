@@ -6,6 +6,17 @@ def build_model_error(error, text="", usage=None):
     content = [{"type": "text", "text": text}] if text else []
     message = build_assistant_message(content, "error", usage)
     message["error_message"] = str(error)
+    # 兼容直接提供 code 以及把错误放在 body.error 中的客户端。
+    body = getattr(error, "body", None)
+    if isinstance(body, dict):
+        body = body.get("error", body)
+    code = getattr(error, "code", None)
+    if isinstance(body, dict):
+        code = body.get("code") or code or body.get("type")
+        if isinstance(body.get("message"), str) and body["message"]:
+            message["error_message"] = body["message"]
+    if isinstance(code, str) and code:
+        message["error_code"] = code
     return message
 
 
@@ -16,10 +27,12 @@ class OpenAIChatModel:
         self.tool_definitions = tool_definitions
         self.stream = stream
 
-    async def __call__(self, messages, *, on_text_delta: Callable[[str], None] | None = None):
+    async def __call__(
+        self, messages, *, on_text_delta: Callable[[str], None] | None = None, allow_tools: bool = True,
+    ):
         request = {"model": self.model_name}
 
-        if self.tool_definitions:
+        if allow_tools and self.tool_definitions:
             request["tools"] = [
                 {
                     "type": "function",
@@ -61,7 +74,7 @@ class OpenAIChatModel:
 
 
 async def collect_text_stream(response, *, on_text_delta: Callable[[str], None] | None = None):
-    parts = []
+    parts: list[str] = []
     finish_reason = None
     tool_calls_buffer = {}
     usage = None
@@ -104,7 +117,7 @@ async def collect_text_stream(response, *, on_text_delta: Callable[[str], None] 
                 if call.function.arguments:
                     tool_calls_buffer[index]["arguments"] += call.function.arguments
 
-    content = [{"type": "text", "text": "".join(parts)}] if parts else []
+    content: list[dict] = [{"type": "text", "text": "".join(parts)}] if parts else []
     for idx in sorted(tool_calls_buffer.keys()):
         data = tool_calls_buffer[idx]
         arguments = {} if finish_reason == "length" else json.loads(data["arguments"])

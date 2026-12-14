@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from water_agent.app import create_session, run_prompt
+from water_agent.compaction import ContextBudget
 from water_agent.config import load_settings, load_trust_file, resolve_project_trust
 from water_agent.modes.interactive import run_interactive
 from water_agent.modes.streaming import TextStreamPrinter, write_stdout
@@ -82,6 +83,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--interactive", action="store_true",
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
              "/model 查看或切换模型，/tree 查看并切换分支，/fork 复制所选节点之前的历史，"
+             "/compact [--keep N] [摘要重点] 手动压缩，默认保留约 20000 个 token，"
              "/new 重置，/exit 退出",
     )
     parser.add_argument(
@@ -89,6 +91,19 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         help="实时显示回复，交互模式默认开启，单次提问默认关闭",
     )
     parser.add_argument("--model", help="指定本次模型，优先于会话记录和配置文件")
+    parser.add_argument(
+        "--context-window", type=int, metavar="N",
+        help="上下文窗口大小（token），超预算时尝试压缩已保存的历史，仍超预算则停止发送",
+    )
+    parser.add_argument("--no-auto-compact", action="store_true", help="关闭自动压缩，保留请求前预算检查")
+    parser.add_argument(
+        "--keep-recent-tokens", type=int, metavar="N",
+        help="自动压缩时近期原文的保留目标，默认可用预算的四分之一，最多 20000 个 token",
+    )
+    parser.add_argument(
+        "--reserve-tokens", type=int, metavar="N",
+        help="从窗口中预留的 token 数，默认 0，需配合 --context-window 使用",
+    )
     parser.add_argument(
         "--model-input",
         choices=("text", "text,image"),
@@ -161,6 +176,19 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         const=[],
     )
     args = parser.parse_intermixed_args(argv)
+    context_budget = None
+    if args.context_window is not None:
+        try:
+            context_budget = ContextBudget(
+                args.context_window, args.reserve_tokens or 0,
+                auto_compact=not args.no_auto_compact, keep_recent_tokens=args.keep_recent_tokens,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.reserve_tokens is not None:
+        parser.error("--reserve-tokens 需配合 --context-window 使用")
+    elif args.keep_recent_tokens is not None:
+        parser.error("--keep-recent-tokens 需配合 --context-window 使用")
     if args.continue_recent and args.no_session:
         parser.error("--continue 不能与 --no-session 同时使用")
 
@@ -239,6 +267,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd)
 
     session_options = {
+        "context_budget": context_budget,
         "store_factory": None if args.no_session else new_store,
         "initial_store": initial_store,
         "client_factory": client_factory,

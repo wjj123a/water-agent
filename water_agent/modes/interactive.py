@@ -14,6 +14,24 @@ from water_agent.modes.tree import build_tree_rows
 Reader = Callable[[str], str | Awaitable[str]]
 
 
+def _parse_compact(command: str) -> tuple[int, str | None]:
+    """解析 /compact [--keep N] [摘要重点]。"""
+    parts = command.split(maxsplit=1)
+    args = parts[1].split(maxsplit=2) if len(parts) > 1 else []
+    if not args or not args[0].startswith("--"):
+        return 20_000, parts[1] if args else None
+    usage = "用法：/compact [--keep 正整数] [摘要重点]"
+    if args[0] != "--keep" or len(args) < 2 or not args[1].isdecimal():
+        raise ValueError(usage)
+    try:
+        keep = int(args[1])
+    except ValueError:
+        raise ValueError(usage) from None
+    if keep < 1 or (len(args) == 3 and args[2].startswith("--")):
+        raise ValueError(usage)
+    return keep, args[2] if len(args) == 3 else None
+
+
 def _is_input_file() -> bool:
     # Windows 管道也可能报告 seekable() 为 True，优先使用文件描述符的类型。
     try:
@@ -43,11 +61,22 @@ async def run_interactive(
         if "text" in event:
             write_line(f"Agent：{event['text']}")
 
+    def print_compaction(event: dict) -> None:
+        if event["type"] == "context_overflow":
+            notify("模型服务报告上下文超限，正在检查能否压缩后重试。")
+        elif event["type"] == "auto_compaction_start":
+            notify("正在自动压缩历史。")
+        elif event["node_id"] is not None:
+            notify("自动压缩完成，继续当前任务。")
+
     tool_printer = ToolStatusPrinter(write_line)
     handlers: dict[str, Callable[[dict], None]] = {
         "tool_execution_start": tool_printer,
         "tool_execution_end": tool_printer,
         "message_end": print_answer,
+        "context_overflow": print_compaction,
+        "auto_compaction_start": print_compaction,
+        "auto_compaction_end": print_compaction,
     }
     printer = TextStreamPrinter(write_chunk, prefix="Agent：") if write_chunk is not None else None
     if printer is not None:
@@ -71,6 +100,35 @@ async def run_interactive(
         if reply.get("stop_reason") in ("error", "aborted"):
             reason = reply.get("error_message") or "模型请求失败或中止"
             notify(f"错误：{reason}")
+
+    # 压缩期间没有运行中的 Agent 消费引导消息，先单独收集待发输入。
+    compaction_queue: list[tuple[str, bool]] | None = None
+
+    async def compact(keep: int, focus: str | None) -> None:
+        nonlocal compaction_queue
+        queued: list[tuple[str, bool]] = []
+        compaction_queue = queued
+        notify(f"正在压缩会话，目标保留最近 {keep} 个 token。可输入 /cancel 取消。")
+        try:
+            node_id = await session.compact(keep_recent_tokens=keep, custom_instructions=focus)
+        except Exception as error:
+            notify(f"压缩失败：{error}")
+        else:
+            if node_id is None:
+                notify("当前没有可压缩的旧消息，无需压缩。")
+            else:
+                notify("压缩完成，摘要已保存。输入 /tree 可查看压缩节点。")
+        finally:
+            compaction_queue = None
+
+        if queued:
+            first, _ = queued[0]
+            for value, follow in queued[1:]:
+                if follow:
+                    session.follow_up(value)
+                else:
+                    session.steer(value)
+            await submit(first)
 
     # 重定向的普通文件是预录脚本，按行等待每次回答。终端和管道允许实时干预。
     scripted = read_line is input and _is_input_file()
@@ -132,18 +190,29 @@ async def run_interactive(
                 if running is None:
                     notify("当前没有正在执行的任务。")
                 else:
+                    discarded = len(compaction_queue or [])
                     running.cancel()
                     await asyncio.gather(running, return_exceptions=True)
                     running = None
                     notify("当前任务已取消。")
+                    if discarded:
+                        notify(f"已取消 {discarded} 条排队输入，未发送。")
                 continue
 
             parts = command.split(maxsplit=1)
-            if command in ("/new", "/tree", "/fork") or parts[0] == "/model":
+            if command in ("/new", "/tree", "/fork") or parts[0] in ("/model", "/compact"):
                 if command == "/model":
                     notify(f"当前模型：{session.model_name or '未指定'}")
                 elif running is not None:
                     notify("当前任务正在执行，请等待完成或先输入 /cancel。")
+                elif parts[0] == "/compact":
+                    try:
+                        keep, focus = _parse_compact(command)
+                    except ValueError as error:
+                        notify(str(error))
+                    else:
+                        running = asyncio.create_task(compact(keep, focus))
+                        await asyncio.sleep(0)
                 elif command in ("/tree", "/fork"):
                     tree_action = command
                     tree_rows = build_tree_rows(session.get_tree(), session.leaf_id)
@@ -175,6 +244,9 @@ async def run_interactive(
                 running = asyncio.create_task(submit(text))
                 # 让提问先启动，立即完成的任务无需再与读行任务竞争。
                 await asyncio.sleep(0)
+            elif compaction_queue is not None:
+                compaction_queue.append((text, parts[0] == "/follow"))
+                notify("已排队，压缩结束后发送。")
             elif parts[0] == "/follow":
                 session.follow_up(text)
                 notify("已加入后续队列。")

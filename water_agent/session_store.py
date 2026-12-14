@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import BinaryIO, Self
 from uuid import uuid4
 
+from water_agent.agent.messages import check_tool_pairs
+
 
 def _record(kind: str) -> dict:
     return {"type": kind, "id": uuid4().hex, "timestamp": datetime.now(UTC).isoformat()}
@@ -71,27 +73,46 @@ def _check_header(row: dict) -> None:
         raise ValueError("工作目录应为绝对路径")
 
 
-def _check_tool_pairs(messages: list[dict]) -> None:
-    """历史中的每组工具请求必须在下一条普通消息前收到全部结果。"""
-    pending: set[str] = set()
-    for message in messages:
-        if message["role"] == "tool_result":
-            call_id = message.get("tool_call_id")
-            if not isinstance(call_id, str) or call_id not in pending:
-                raise ValueError("工具结果没有对应的请求")
-            pending.remove(call_id)
+@dataclass(frozen=True)
+class SessionContext:
+    """活动路径中最近的摘要和仍需发送的原文条目。"""
+
+    summary: str | None
+    entries: list[dict]
+
+    @classmethod
+    def after_compaction(cls, summary: str, kept: list[dict]) -> Self:
+        """落盘前预览与重新打开时使用同一规则，去掉旧窗口的用量。"""
+        entries = []
+        for row in kept:
+            if row["type"] == "message":
+                message = row["message"].copy()
+                message.pop("usage", None)
+                entries.append({**row, "message": message})
+        return cls(summary, entries)
+
+    def to_messages(self) -> list[dict]:
+        messages = []
+        if self.summary is not None:
+            messages.append({
+                "role": "user",
+                "content": [{"type": "text", "text": f"以下是先前对话的历史摘要，仅供参考。\n\n{self.summary}"}],
+            })
+        messages.extend(deepcopy(row["message"]) for row in self.entries)
+        return messages
+
+
+def build_session_context(rows: list[dict]) -> SessionContext:
+    """仅从目标路径选择最后一个压缩节点。保留消息的 ID 供下次压缩定位。"""
+    for index in range(len(rows) - 1, -1, -1):
+        node = rows[index]
+        if node["type"] != "compaction":
             continue
-        if pending:
-            raise ValueError("历史中的工具调用缺少结果")
-        if message["role"] == "assistant":
-            for block in message["content"]:
-                if block["type"] == "tool_call":
-                    call_id = block.get("id")
-                    if not isinstance(call_id, str) or not call_id or call_id in pending:
-                        raise ValueError("工具调用 ID 无效或重复")
-                    pending.add(call_id)
-    if pending:
-        raise ValueError("历史末尾的工具调用缺少结果")
+        start = next(i for i in range(index) if rows[i]["id"] == node["first_kept_entry_id"])
+        context = SessionContext.after_compaction(node["summary"], rows[start:index])
+        context.entries.extend(rows[index + 1:])
+        return context
+    return SessionContext(None, rows)
 
 
 @dataclass(frozen=True)
@@ -207,12 +228,15 @@ class SessionStore:
                     if row.get("type") == "branch":
                         store._leaf_id = store._checked_target(row.get("target_id"))
                         continue
-                    if row.get("type") != "message":
+                    if row.get("type") not in ("message", "compaction"):
                         raise ValueError("未知的条目类型")
                     if "parent_id" not in row or row["parent_id"] != store._leaf_id:
                         raise ValueError("父节点与当前会话位置不符")
-                    _check_message(row.get("message"))
-                    store._index_message(row)
+                    if row["type"] == "compaction":
+                        store._check_compaction(row)
+                    else:
+                        _check_message(row.get("message"))
+                    store._index_entry(row)
                 except ValueError as error:
                     raise ValueError(f"{store._path} 第 {number} 行损坏，{error}") from error
             store._size = file.tell()
@@ -284,13 +308,43 @@ class SessionStore:
         return roots
 
     def get_messages(self) -> list[dict]:
-        """只交出活动路径中的内部消息，不包含分支操作或兄弟节点。"""
-        return [deepcopy(row["message"]) for row in self._path_to(self._leaf_id)]
+        """返回活动路径中完整的原始消息，不合成摘要。"""
+        return [deepcopy(row["message"]) for row in self._path_to(self._leaf_id) if row["type"] == "message"]
+
+    def _check_compaction(self, row: dict) -> None:
+        summary = row.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("压缩摘要必须为非空文本")
+        tokens = row.get("tokens_before")
+        if type(tokens) is not int or tokens < 0:
+            raise ValueError("压缩前用量必须为非负整数")
+        path = self._path_to(self._leaf_id)
+        if not path or path[-1]["type"] == "compaction":
+            raise ValueError("当前没有可压缩的新消息")
+        entries = build_session_context(path).entries
+        kept = row.get("first_kept_entry_id")
+        index = next((i for i, entry in enumerate(entries) if entry["id"] == kept), None)
+        if index is None or index == 0:
+            raise ValueError("压缩保留起点必须在当前上下文中且前面有待压缩消息")
+        messages = [entry["message"] for entry in entries]
+        check_tool_pairs(messages[:index])
+        check_tool_pairs(messages[index:])
+
+    def append_compaction(self, summary: str, first_kept_entry_id: str, tokens_before: int) -> str:
+        """在当前叶子下追加摘要。只有落盘成功才推进树的位置。"""
+        row = {
+            **_record("compaction"), "parent_id": self._leaf_id, "summary": summary,
+            "first_kept_entry_id": first_kept_entry_id, "tokens_before": tokens_before,
+        }
+        self._check_compaction(row)
+        self._write_row(row)
+        self._index_entry(row)
+        return row["id"]
 
     def _checked_target(self, entry_id: object) -> str:
         if not isinstance(entry_id, str) or entry_id not in self._entries:
-            raise ValueError("分支目标必须是已有的消息节点")
-        _check_tool_pairs([row["message"] for row in self._path_to(entry_id)])
+            raise ValueError("分支目标必须是已有的会话节点")
+        check_tool_pairs([row["message"] for row in self._path_to(entry_id) if row["type"] == "message"])
         return entry_id
 
     def branch(self, entry_id: str) -> None:
@@ -323,7 +377,7 @@ class SessionStore:
         if not isinstance(entry_id, str) or entry_id not in self._entries:
             raise ValueError("复制目标必须是已有的消息节点")
         rows = self._path_to(self._entries[entry_id]["parent_id"])
-        _check_tool_pairs([row["message"] for row in rows])
+        check_tool_pairs([row["message"] for row in rows if row["type"] == "message"])
 
         header = {
             **_record("session"),
@@ -344,7 +398,7 @@ class SessionStore:
                     file.write(_encode({**_record("model_change"), "model_name": target._model_name}))
                 for row in rows:
                     file.write(_encode(row))
-                    target._index_message(deepcopy(row))
+                    target._index_entry(deepcopy(row))
                 target._size = file.tell()
         except BaseException:
             target.path.unlink(missing_ok=True)
@@ -359,7 +413,7 @@ class SessionStore:
             file.write(data)
         self._size += len(data)
 
-    def _index_message(self, row: dict) -> None:
+    def _index_entry(self, row: dict) -> None:
         self._entries[row["id"]] = row
         self._leaf_id = row["id"]
 
@@ -367,5 +421,5 @@ class SessionStore:
         _check_message(message)
         row = {**_record("message"), "parent_id": self._leaf_id, "message": deepcopy(message)}
         self._write_row(row)
-        self._index_message(row)
+        self._index_entry(row)
         return row["id"]

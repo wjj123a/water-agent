@@ -3,7 +3,10 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from water_agent.agent.loop import run_agent
-from water_agent.session_store import SessionStore
+from water_agent.compaction import (
+    ContextBudget, ContextBudgetExceeded, estimate_context_tokens, generate_summary, prepare_compaction,
+)
+from water_agent.session_store import SessionContext, SessionStore, build_session_context
 
 
 class AgentSession:
@@ -18,12 +21,14 @@ class AgentSession:
         tool_definitions: list[dict] | None = None,
         store_factory: Callable[[], SessionStore] | None = None,
         initial_store: SessionStore | None = None,
+        context_budget: ContextBudget | None = None,
     ):
         self.model = model
         self.model_name = model_name
         self._resolve_model = resolve_model
         self.tools = tools
         self.tool_definitions = tool_definitions
+        self.context_budget = context_budget
         self._system_prompt = system_prompt
         self._store_factory = store_factory
         self._store: SessionStore | None = None
@@ -33,7 +38,7 @@ class AgentSession:
         self.reset()
         if initial_store is not None:
             self._store = initial_store
-            self.messages.extend(initial_store.get_messages())
+            self.messages.extend(build_session_context(initial_store.get_branch()).to_messages())
             self._saved_count = len(self.messages)
 
     @staticmethod
@@ -104,7 +109,7 @@ class AgentSession:
 
     @property
     def leaf_id(self) -> str | None:
-        """当前已保存的消息节点。"""
+        """当前已保存的消息或压缩节点。"""
         return self._store.leaf_id if self._store is not None else None
 
     def get_tree(self) -> list[dict]:
@@ -125,7 +130,7 @@ class AgentSession:
 
     def _messages_for_path(self, rows: list[dict]) -> list[dict]:
         messages = self._initial_messages()
-        messages.extend(row["message"] for row in rows)
+        messages.extend(build_session_context(rows).to_messages())
         if self._resolve_model is not None and self.model_name is not None and self._has_images(messages):
             self._resolve_model(self.model_name, True)
         return messages
@@ -179,12 +184,81 @@ class AgentSession:
             self._store.append_model_change(self.model_name)
         while self._saved_count < len(self.messages):
             message = self.messages[self._saved_count]
-            if "error_message" in message:
+            if "error_message" in message or "error_code" in message:
                 # 服务端异常详情只在当前进程显示。
                 message = message.copy()
-                del message["error_message"]
+                message.pop("error_message", None)
+                message.pop("error_code", None)
             self._store.append_message(message)
             self._saved_count += 1
+
+    async def compact(
+        self, *, keep_recent_tokens: int = 20_000, custom_instructions: str | None = None,
+    ) -> str | None:
+        """压缩当前已保存分支，返回新节点 ID。没有可压缩前缀时返回 None。"""
+        if self._running:
+            raise RuntimeError("请等待当前任务结束后再压缩")
+        if type(keep_recent_tokens) is not int or keep_recent_tokens <= 0:
+            raise ValueError("保留的 token 数必须为正整数")
+        self._running = True
+        try:
+            self._save_pending_messages()
+            if self._store is None and len(self.messages) > self._saved_count:
+                raise RuntimeError("持久化压缩需要启用会话存储")
+            return await self._compact_saved(keep_recent_tokens, custom_instructions=custom_instructions)
+        finally:
+            self._running = False
+
+    async def _compact_saved(
+        self, keep_recent_tokens: int, *, custom_instructions: str | None = None,
+        pending: list[dict] | None = None, on_event: Callable[[dict], None] | None = None,
+    ) -> str | None:
+        """仅压缩已落盘部分。自动模式下 pending 为尚未发送的输入，可能为空列表。"""
+        store = self._store
+        if store is None:
+            return None
+        rows = store.get_branch()
+        if not rows or rows[-1]["type"] == "compaction":
+            return None
+        context = build_session_context(rows)
+        messages = self._initial_messages()
+        messages.extend(entry["message"] for entry in context.entries)
+        plan = prepare_compaction(
+            messages, keep_recent_tokens=keep_recent_tokens,
+            previous_summary=context.summary, tool_definitions=self.tool_definitions,
+        )
+        if plan is None:
+            return None
+
+        kept = context.entries[-len(plan.kept_messages):]
+        budget = self.context_budget
+        if pending is not None and budget is not None:
+            # 即使无摘要也放不下时，跳过无效的模型调用。
+            minimum = estimate_context_tokens([*plan.system_messages, *pending], tool_definitions=self.tool_definitions)
+            if budget.exceeded(minimum.tokens):
+                return None
+
+        node_id = None
+        if on_event is not None:
+            on_event({"type": "auto_compaction_start", "tokens_before": plan.tokens_before})
+        try:
+            summary = await generate_summary(
+                plan, self.model, context_budget=budget, custom_instructions=custom_instructions,
+            )
+            if store.leaf_id != rows[-1]["id"]:
+                raise RuntimeError("摘要生成期间会话位置已变化")
+            rebuilt = plan.system_messages + SessionContext.after_compaction(summary, kept).to_messages()
+            if pending is not None and budget is not None:
+                estimate = estimate_context_tokens([*rebuilt, *pending], tool_definitions=self.tool_definitions)
+                if budget.exceeded(estimate.tokens):
+                    raise ContextBudgetExceeded(estimate, budget, None)
+            node_id = store.append_compaction(summary, kept[0]["id"], plan.tokens_before)
+            self.messages = rebuilt
+            self._saved_count = len(rebuilt)
+            return node_id
+        finally:
+            if on_event is not None:
+                on_event({"type": "auto_compaction_end", "node_id": node_id})
 
     async def prompt(
         self,
@@ -198,6 +272,19 @@ class AgentSession:
             raise RuntimeError("当前会话正在处理上一条输入，请使用 steer() 或 follow_up() 排队")
 
         user = self._user_message(text, images)
+        budget = self.context_budget
+
+        async def compact_context(history: list[dict], completed_count: int) -> list[dict] | None:
+            if budget is None:
+                return None
+            # 首次调用前只有旧历史已确认，工具回填后则以刚完成的那一步为界。
+            pending = history[completed_count or len(self.messages):]
+            if completed_count:
+                self.messages = history[:completed_count]
+                self._save_pending_messages()
+            node_id = await self._compact_saved(budget.auto_keep_tokens, pending=pending, on_event=on_event)
+            return [*self.messages, *pending] if node_id is not None else None
+
         self._running = True
         try:
             # 如果上一次写入失败，先补齐历史，避免重跑模型和工具。
@@ -211,9 +298,16 @@ class AgentSession:
                 stream_text=stream_text,
                 get_steering_message=self._take_steering,
                 get_follow_up_message=self._take_follow_up,
+                context_budget=budget,
+                compact_context=compact_context if self._store is not None or self._store_factory is not None else None,
             )
             self._save_pending_messages()
             return self.messages
+        except ContextBudgetExceeded as error:
+            if error.completed_history is not None:
+                self.messages = error.completed_history
+                self._save_pending_messages()
+            raise
         finally:
             self._clear_queues()
             self._running = False
