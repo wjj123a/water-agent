@@ -193,16 +193,28 @@ class SessionStore:
         self._header: dict = {}
         self._model_name: str | None = None
 
+    @staticmethod
+    def new_header(cwd: str | Path) -> dict:
+        """预先分配会话标识。输出首条事件时无需创建空会话文件。"""
+        return {**_record("session"), "version": 1, "cwd": str(Path(cwd).resolve())}
+
+    @property
+    def header(self) -> dict:
+        return deepcopy(self._header)
+
     @classmethod
-    def create(cls, path: str | Path, *, cwd: str | Path) -> Self:
+    def create(cls, path: str | Path, *, cwd: str | Path, header: dict | None = None) -> Self:
         """独占创建，避免覆盖同名历史。"""
         store = cls(Path(path).resolve())
-        store._header = {**_record("session"), "version": 1, "cwd": str(Path(cwd).resolve())}
-        header = _encode(store._header)
+        data = _encode(cls.new_header(cwd) if header is None else header)
+        store._header = _decode_record(data)
+        _check_header(store._header)
+        if Path(store._header["cwd"]) != Path(cwd).resolve():
+            raise ValueError("会话头与当前工作目录不符")
         store._path.parent.mkdir(parents=True, exist_ok=True)
         with store._path.open("xb") as file:
-            file.write(header)
-        store._size = len(header)
+            file.write(data)
+        store._size = len(data)
         return store
 
     @classmethod

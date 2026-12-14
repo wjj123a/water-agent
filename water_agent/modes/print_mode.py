@@ -15,6 +15,25 @@ def write_stderr(text: str) -> None:
     print(text, file=sys.stderr, end="", flush=True)
 
 
+def final_reply_error(history: list[dict]) -> str | None:
+    """文本与 JSON 共用最终状态判断，避免同一任务在不同模式返回不同退出码。"""
+    if not history or history[-1].get("role") != "assistant":
+        return "未收到最终助手回复。"
+    reply = history[-1]
+    reason = reply.get("stop_reason")
+    if reason in ("error", "aborted"):
+        return reply.get("error_message") or "模型请求失败或中止"
+    if reason == "content_filter":
+        return "模型回复被内容过滤器拦截。"
+    if reason == "length":
+        return "模型达到输出长度限制，回复已截断。"
+    return None
+
+
+def reply_text(reply: dict) -> str:
+    return "".join(block["text"] for block in reply["content"] if block["type"] == "text")
+
+
 async def run_print_mode(
     submit: SubmitPrompt,
     *,
@@ -34,24 +53,14 @@ async def run_print_mode(
 
     if printer is not None:
         printer.finish_line()
-    if not history or history[-1].get("role") != "assistant":
-        write_error("未收到最终助手回复。\n")
-        return 1
-
-    reply = history[-1]
-    reason = reply.get("stop_reason")
-    if reason in ("error", "aborted"):
-        write_error((reply.get("error_message") or "模型请求失败或中止") + "\n")
-        return 1
-    if reason == "content_filter":
-        write_error("模型回复被内容过滤器拦截。\n")
-        return 1
-
-    if not stream:
-        text = "".join(block["text"] for block in reply["content"] if block["type"] == "text")
+    diagnostic = final_reply_error(history)
+    if not stream and history and history[-1].get("role") == "assistant" and (
+        diagnostic is None or history[-1].get("stop_reason") == "length"
+    ):
+        text = reply_text(history[-1])
         if text:
             write(text if text.endswith("\n") else text + "\n")
-    if reason == "length":
-        write_error("模型达到输出长度限制，回复已截断。\n")
+    if diagnostic is not None:
+        write_error(diagnostic + "\n")
         return 1
     return 0

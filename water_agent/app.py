@@ -90,6 +90,7 @@ async def run_prompt(
     images: list[dict[str, str]] | None = None,
     model_input: list[str] | tuple[str, ...] | None = None,
     on_event: Callable[[dict], None] | None = None,
+    stream_text: bool = True,
     context_budget: ContextBudget | None = None,
 ) -> list[dict]:
 
@@ -114,8 +115,7 @@ async def run_prompt(
         context_budget=context_budget,
     ) as session:
 
-        return await session.prompt(
-            prompt,
-            images=images,
-            on_event=on_event,
-        )
+        # JSON 的非流式模式仍需要工具和压缩事件，单独关闭文本增量。
+        if on_event is not None and not stream_text:
+            return await session.prompt(prompt, images=images, on_event=on_event, stream_text=False)
+        return await session.prompt(prompt, images=images, on_event=on_event)

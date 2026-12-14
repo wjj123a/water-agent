@@ -11,6 +11,7 @@ from water_agent.app import create_session, run_prompt
 from water_agent.compaction import ContextBudget
 from water_agent.config import load_settings, load_trust_file, resolve_project_trust
 from water_agent.modes.interactive import run_interactive
+from water_agent.modes.json_mode import run_json_mode
 from water_agent.modes.print_mode import run_print_mode
 from water_agent.modes.streaming import write_stdout
 from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
@@ -85,7 +86,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "--print", "-p", dest="print_mode", action="store_true",
         help="运行一条任务，打印回答后退出。未提供提示词时可从标准输入读取。",
     )
-    parser.add_argument("--mode", choices=("text",), help="单次输出格式，默认 text")
+    parser.add_argument("--mode", choices=("text", "json"), help="单次输出格式，默认 text，json 逐行输出事件")
     parser.add_argument(
         "--interactive", action="store_true",
         help="连续对话，忙碌时输入文字引导，/follow 追加任务，/cancel 取消，"
@@ -95,7 +96,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
     )
     parser.add_argument(
         "--stream", action=argparse.BooleanOptionalAction,
-        help="实时显示回复，交互模式默认开启，单次提问默认关闭",
+        help="实时显示回复，交互与 JSON 模式默认开启，单次文本提问默认关闭",
     )
     parser.add_argument("--model", help="指定本次模型，优先于会话记录和配置文件")
     parser.add_argument(
@@ -201,7 +202,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     if args.resume and args.no_session:
         parser.error("--resume 不能与 --no-session 同时使用")
-    explicit_print = args.print_mode or args.mode == "text"
+    explicit_print = args.print_mode or args.mode is not None
     if explicit_print and args.interactive:
         parser.error("打印模式不能与 --interactive 同时使用")
     if explicit_print and args.prompt is None:
@@ -283,8 +284,12 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
         client_factory = AsyncOpenAI
 
+    json_header = None
+    if args.mode == "json":
+        json_header = initial_store.header if initial_store is not None else SessionStore.new_header(cwd)
+
     def new_store() -> SessionStore:
-        return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd)
+        return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd, header=json_header)
 
     session_options = {
         "context_budget": context_budget,
@@ -297,7 +302,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "system_prompt": system_prompt,
     }
 
-    stream = args.interactive if args.stream is None else args.stream
+    stream = (args.interactive or args.mode == "json") if args.stream is None else args.stream
     try:
         if args.model_input is not None:
             model_inputs[model_name] = args.model_input.split(",")
@@ -316,8 +321,11 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             model_name,
             images=images,
             model_input=model_input,
+            stream_text=stream,
             **session_options,
         )
+        if json_header is not None:
+            return asyncio.run(run_json_mode(submit, session_header=json_header))
         return asyncio.run(run_print_mode(submit, stream=stream))
     except (RuntimeError, ValueError, OSError) as error:
         print(str(error), file=sys.stderr)
