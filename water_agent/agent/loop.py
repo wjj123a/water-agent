@@ -1,144 +1,24 @@
-import asyncio
+"""模型轮次与工具调用的生命周期。"""
+
 import copy
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 
-from water_agent.agent.events import event_scope, notify_observer
-from water_agent.agent.messages import (
-    interrupted_tool_result, replay_history, validate_message, validate_text_result,
-)
-from water_agent.agent.result import AgentResult
-from water_agent.compaction import (
-    ContextBudget, ContextBudgetExceeded, build_usage_context, estimate_context_tokens, is_context_overflow,
-)
-from water_agent.providers.model_registry import ModelSpec
-from water_agent.extensions import ExtensionAPI
-from water_agent.tools.file_mutation import MutationSkipped
-from water_agent.tools.progress import tool_progress
-from water_agent.tools.read import ReadImage
-from water_agent.tools.validation import validate_tool_arguments
+from water_agent.ai.messages import validate_message
+from water_agent.ai.models import ModelSpec
+from water_agent.ai.usage import build_usage_context
 
-
-async def execute_tool_call(
-    call: dict,
-    tools: dict,
-    definitions_by_name: dict,
-    *,
-    on_event: Callable[[dict], None] | None = None,
-    truncated: bool = False,
-    extensions: ExtensionAPI | None = None,
-    image_outputs: dict[str, ReadImage] | None = None,
-) -> dict:
-    name = call["name"]
-    identity = {"tool_call_id": call["id"], "tool_name": name}
-
-    def emit(kind: str, **fields: object) -> None:
-        if on_event is not None:
-            notify_observer(on_event, {"type": kind, **identity, **fields})
-
-    def on_update(text: str) -> None:
-        emit("tool_execution_update", partial_result=[{"type": "text", "text": text}])
-
-    emit("tool_execution_start")
-
-    is_error = True
-    image = None
-    tool = tools.get(name)
-    if truncated:
-        content = [{"type": "text", "text": "模型输出被截断，请重新生成完整的工具参数。"}]
-    elif "arguments_error" in call:
-        content = [{"type": "text", "text": call["arguments_error"]}]
-    elif tool is None:
-        content = [{"type": "text", "text": f"工具{name}未注册"}]
-    else:
-        try:
-            arguments = call["arguments"]
-            definition = definitions_by_name.get(name)
-            if extensions is not None and name in extensions.validators:
-                arguments = extensions.validators[name](arguments)
-            elif definition is not None:
-                arguments = validate_tool_arguments(definition, arguments)
-
-            if extensions is not None:
-                extensions.check_call(identity, arguments)
-            with tool_progress(on_update if on_event is not None else None):
-                result = await tool(**arguments)
-                if isinstance(result, ReadImage):
-                    image = result
-                    hint = "见后续图片附件" if image_outputs is not None else "当前模型不支持图片输入，仅返回文件信息"
-                    content = [{"type": "text", "text": f"{image.description}，{hint}"}]
-                else:
-                    content = validate_text_result(result)
-            is_error = False
-        except asyncio.CancelledError:
-            emit("tool_execution_end", is_error=True, cancelled=True)
-            raise
-        except Exception as error:
-            content = [{"type": "text", "text": f"发生错误{error}"}]
-
-    if extensions is not None:
-        try:
-            original = copy.deepcopy(content) if image else None
-            content = extensions.process_result(identity, content, is_error)
-            if image and original != content:
-                image = None
-        except Exception as error:
-            is_error = True
-            content = [{"type": "text", "text": f"扩展处理工具结果失败：{error}"}]
-    if image and not is_error and image_outputs is not None:
-        image_outputs[call["id"]] = image
-    emit("tool_execution_end", is_error=is_error)
-    return {"role": "tool_result", **identity, "content": content, "is_error": is_error}
-
-
-async def _execute_tool_batch(
-    calls: list[dict],
-    execute: Callable[[dict], Awaitable[dict]],
-    commit: Callable[[list[dict]], None],
-    *,
-    parallel: bool,
-) -> None:
-    """按原下标收集回执。只有当前批次已有真实结果时，取消才需要补齐其余调用。"""
-    started: set[int] = set()
-    completed: dict[int, dict] = {}
-
-    async def run_one(index: int) -> None:
-        started.add(index)
-        try:
-            completed[index] = await execute(calls[index])
-        except MutationSkipped:
-            # 工具已进入等待队列，但尚未执行实际修改。
-            started.discard(index)
-            raise
-
-    tasks: list[asyncio.Task[None]] = []
-    try:
-        if parallel:
-            tasks = [asyncio.create_task(run_one(i)) for i in range(len(calls))]
-            await asyncio.gather(*tasks)
-        else:
-            for i in range(len(calls)):
-                await run_one(i)
-    except asyncio.CancelledError:
-        # 单个子任务取消时，gather 不会停止同批工具。外层取消时则可能已有工具在异步清理。
-        pending = [task for task in tasks if not task.done()]
-        for task in pending:
-            if not task.cancelling():
-                task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        if completed:
-            commit([
-                completed[i] if i in completed else interrupted_tool_result(call, skipped=i not in started)
-                for i, call in enumerate(calls)
-            ])
-        raise
-    commit([completed[i] for i in range(len(calls))])
+from .events import event_scope
+from .hooks import ContextPolicy, ToolHooks
+from .messages import replay_history
+from .result import AgentResult
+from .tools.executor import execute_tool_batch, execute_tool_call
+from .tools.types import ToolImage
 
 
 async def _request_reply(
     model, history, on_event: Callable[[dict], None] | None, *, stream_text: bool, turn: int,
-    recover_overflow: Callable[[], Awaitable[list[dict] | None]] | None = None,
+    recover_overflow: Callable[[dict], Awaitable[list[dict] | None]] | None = None,
 ) -> tuple[list[dict], dict, str]:
     """在同一次回答中最多恢复一次，已展示的流式内容不能重放。"""
     characters = 0
@@ -161,8 +41,8 @@ async def _request_reply(
 
     with event_scope(on_event, "message", turn=turn) as end_event:
         reply = await request(history)
-        if recover_overflow is not None and not characters and not reply.get("content") and is_context_overflow(reply):
-            rebuilt = await recover_overflow()
+        if recover_overflow is not None and not characters and not reply.get("content"):
+            rebuilt = await recover_overflow(reply)
             if rebuilt is not None:
                 history = rebuilt
                 reply = await request(history)
@@ -189,10 +69,10 @@ async def run_agent(
     stream_text: bool = True,
     get_steering_message: Callable[[], dict | None] | None = None,
     get_follow_up_message: Callable[[], dict | None] | None = None,
-    context_budget: ContextBudget | None = None,
+    context_budget: ContextPolicy | None = None,
     model_spec: ModelSpec | None = None,
     compact_context: Callable[[list[dict], int], Awaitable[list[dict] | None]] | None = None,
-    extensions: ExtensionAPI | None = None,
+    extensions: ToolHooks | None = None,
     on_tool_batch_completed: Callable[[list[dict]], None] | None = None,
     emit_agent_events: bool = True,
 ):
@@ -211,16 +91,14 @@ async def run_agent(
         completed_count = 0
         turn = 0
 
-        async def recover_overflow() -> list[dict] | None:
-            if context_budget is None or compact_context is None:
+        async def recover_overflow(reply: dict) -> list[dict] | None:
+            if context_budget is None or compact_context is None or not context_budget.is_overflow(reply):
                 return None
             if on_event is not None:
                 on_event({"type": "context_overflow"})
             rebuilt = await compact_context(history, completed_count)
             if rebuilt is not None:
-                estimate = estimate_context_tokens(rebuilt, tool_definitions=tool_definitions, model=model_spec)
-                if context_budget.exceeded(estimate.tokens):
-                    raise ContextBudgetExceeded(estimate, context_budget, None)
+                context_budget.needs_compaction(rebuilt, tool_definitions, model_spec, 0, can_compact=False)
             return rebuilt
 
         while True:
@@ -231,19 +109,16 @@ async def run_agent(
 
             # 每次请求都检查，包括工具回填和排队输入之后的请求。
             can_compact = context_budget is not None and context_budget.auto_compact and compact_context is not None
-            if context_budget is not None:
-                estimate = estimate_context_tokens(history, tool_definitions=tool_definitions, model=model_spec)
-                if context_budget.exceeded(estimate.tokens) and can_compact and compact_context is not None:
-                    # 每次待发请求最多尝试一次。原地续跑，避免重新执行前面的工具。
-                    rebuilt = await compact_context(history, completed_count)
-                    can_compact = False
-                    if rebuilt is not None:
-                        history = rebuilt
-                        completed_count = 0  # 重建时已由会话层保存完整步骤
-                        estimate = estimate_context_tokens(history, tool_definitions=tool_definitions, model=model_spec)
-                if context_budget.exceeded(estimate.tokens):
-                    completed = history[:completed_count] if completed_count else None
-                    raise ContextBudgetExceeded(estimate, context_budget, completed)
+            if context_budget is not None and context_budget.needs_compaction(
+                history, tool_definitions, model_spec, completed_count, can_compact=can_compact,
+            ):
+                # 同一轮只重建一次，重建前的完整步骤由调用方保存。
+                assert compact_context is not None
+                rebuilt = await compact_context(history, completed_count)
+                can_compact = False
+                if rebuilt is not None:
+                    history, completed_count = rebuilt, 0
+                context_budget.needs_compaction(history, tool_definitions, model_spec, completed_count, can_compact=False)
 
             turn += 1
             with event_scope(on_event, "turn", turn=turn) as turn_end:
@@ -261,7 +136,7 @@ async def run_agent(
                 calls = [block for block in reply["content"] if block["type"] == "tool_call"]
                 if calls:
                     truncated = reply.get("stop_reason") == "length"
-                    images: dict[str, ReadImage] = {}
+                    images: dict[str, ToolImage] = {}
                     vision = model_spec is not None and "image" in model_spec.input_types
 
                     async def execute(call):
@@ -288,7 +163,7 @@ async def run_agent(
                         call["name"] in extensions.sequential_tools for call in calls
                     )
                     parallel = tool_execution == "parallel" and not truncated and not requires_serial
-                    await _execute_tool_batch(calls, execute, commit, parallel=parallel)
+                    await execute_tool_batch(calls, execute, commit, parallel=parallel)
 
             # 记录已完成的边界，下一条尚未发送的排队消息不能作为历史保存。
             completed_count = len(history)

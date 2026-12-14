@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from water_agent.resources import load_project_context_files
-from water_agent.session_store import SessionStore
+from water_agent.coding_agent.context.context_files import load_project_context_files
+from water_agent.coding_agent.session.store import SessionStore
 
 from . import fixture
 

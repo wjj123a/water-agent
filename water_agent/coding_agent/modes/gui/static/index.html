@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__WINDOW_KEY__' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'">
+<title>Water Agent</title>
+<style>/* APP_STYLE */</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs>
+ <linearGradient id="brand" x2=".78" y2="1"><stop stop-color="#58dfdc"/><stop offset=".56" stop-color="#208eed"/><stop offset="1" stop-color="#214fc2"/></linearGradient>
+ <symbol id="mark" viewBox="0 0 36 40">
+  <path d="M18 1C15 7 3 16 3 25a15 15 0 0 0 30 0C33 16 21 7 18 1Z" fill="url(#brand)"/>
+  <path d="M6 26C12 32 21 17 30 23C22 21 17 38 6 26Z" fill="#edffff"/>
+  <path d="M17 35C22 34 26 27 30 26C29 32 23 36 17 35Z" fill="#99fafa" opacity=".86"/>
+ </symbol>
+</defs>
+</svg>
+<div id="shell">
+ <div id="veil"></div>
+ <aside id="sidebar" class="frost">
+  <div class="brand"><svg class="mark"><use href="#mark"/></svg><span class="flex">Water Agent</span><button class="iconBtn" id="fold" data-icon="sidebar" title="收起侧栏"></button></div>
+  <button class="glass" id="new" data-icon="plus">新建会话<kbd>Ctrl ⇧ O</kbd></button>
+  <label class="search" data-icon="search"><input type="search" id="filter" placeholder="搜索会话" aria-label="搜索会话"><kbd>Ctrl K</kbd></label>
+  <div class="row section"><span>工作区</span><button class="iconBtn" id="addPlace" data-icon="plus" title="添加工作区"></button></div>
+  <div id="places"></div>
+  <div class="row section"><span>最近会话</span><button class="iconBtn" id="refresh" data-icon="refresh" title="刷新会话"></button></div>
+  <div id="recent"></div>
+ </aside>
+ <main id="main" class="empty">
+  <header>
+   <button id="open" class="iconBtn" data-icon="sidebar" title="展开侧栏"></button>
+   <button id="workspace" data-icon="folder" title="切换工作区"><span id="folder" class="cut"></span></button>
+   <span class="slash">/</span>
+   <button id="title" title="修改名称和标签"><span class="cut">新会话</span><i data-icon="edit"></i></button>
+   <div id="tools">
+    <button class="iconBtn" id="tree" data-icon="branch" title="会话树"></button>
+    <button class="iconBtn" id="usage" data-icon="chart" title="用量统计"></button>
+    <div class="sep"></div><button class="iconBtn" id="settings" data-icon="settings" title="设置"></button>
+   </div>
+  </header>
+  <div id="stage">
+   <div id="intro">
+    <svg class="hero" viewBox="0 0 208 132" aria-hidden="true">
+     <defs>
+      <linearGradient id="dropTint" x1="0" x2=".78" y2="1"><stop stop-color="#fff"/><stop offset=".34" stop-color="#bcf4ff"/><stop offset=".65" stop-color="#53b6fb"/><stop offset="1" stop-color="#1d64cb"/></linearGradient>
+      <linearGradient id="wave" x1=".1" x2=".92" y2=".52"><stop stop-color="#2879e2"/><stop offset=".52" stop-color="#25c1ee"/><stop offset="1" stop-color="#b8fff6"/></linearGradient>
+      <radialGradient id="water" cx=".36" cy=".32" r=".75"><stop stop-color="#fff" stop-opacity=".7"/><stop offset=".54" stop-color="#a2f1ff" stop-opacity=".14"/><stop offset=".8" stop-color="#136acc" stop-opacity=".16"/><stop offset=".95" stop-color="#e2ffff" stop-opacity=".82"/><stop offset="1" stop-color="#3491ee" stop-opacity=".6"/></radialGradient>
+      <radialGradient id="pool"><stop stop-color="#1288de" stop-opacity=".38"/><stop offset="1" stop-color="#55c6f8" stop-opacity="0"/></radialGradient>
+      <linearGradient id="rim" x2=".3" y2="1"><stop stop-color="#6bbeee" stop-opacity=".04"/><stop offset=".8" stop-color="#57b1ea" stop-opacity=".48"/><stop offset="1" stop-color="#fff"/></linearGradient>
+      <path id="teardrop" d="M104 6C96 20 66 45 66 66a38 38 0 1 0 76 0C142 45 112 20 104 6Z"/>
+      <clipPath id="inside"><use href="#teardrop"/></clipPath>
+     </defs>
+     <ellipse cx="104" cy="110" rx="85" ry="15" fill="url(#pool)"/>
+     <g fill="none" stroke="url(#rim)"><ellipse cx="104" cy="109" rx="88" ry="16"/><ellipse cx="104" cy="109" rx="56" ry="10" stroke-width="1.6"/><ellipse cx="104" cy="109" rx="34" ry="6"/></g>
+     <g class="drop">
+      <use href="#teardrop" fill="url(#dropTint)"/>
+      <g clip-path="url(#inside)">
+       <path d="M58 59C79 51 102 89 147 47V112H58Z" fill="#2b80e8" opacity=".65"/>
+       <path d="M59 69C99 94 113 40 152 57V110H59Z" fill="url(#wave)"/>
+       <path d="M62 72C96 111 118 49 147 61C125 62 110 103 84 97Z" fill="#1065d8" opacity=".54"/>
+       <path d="M67 71C95 85 111 47 143 58C116 54 96 96 67 71Z" fill="#e4ffff" opacity=".95"/>
+       <use href="#teardrop" fill="url(#water)"/>
+       <path d="M77 60C80 46 93 36 100 25C99 37 91 49 84 57Q75 66 77 60" fill="white" opacity=".8"/>
+       <path d="M75 83Q109 113 134 77Q115 113 82 92Z" fill="#acfcff" opacity=".72"/>
+      </g>
+      <use href="#teardrop" stroke="url(#rim)" fill="none" stroke-width="1.5"/>
+     </g>
+     <g class="dew"><circle cx="151" cy="35" r="7" fill="url(#water)" stroke="#71c6f9" stroke-opacity=".45"/><circle cx="149" cy="33" r="2" fill="#fff"/>
+      <circle cx="53" cy="81" r="4" fill="url(#dropTint)" opacity=".72"/><circle cx="62" cy="33" r="2" fill="#73bbee"/></g>
+    </svg>
+    <h1>今天想做点什么？</h1>
+   </div>
+   <div id="feed"><div id="history"></div><div id="live" aria-live="polite"></div></div>
+   <div id="dock">
+    <div id="toast" role="status" hidden></div>
+    <div id="requestError" role="alert" hidden><span class="flex"></span><button id="errorModel">切换模型</button><button class="iconBtn" id="dismissError" data-icon="close" title="关闭提示"></button></div>
+    <div id="composer">
+     <div id="files"></div>
+     <textarea id="prompt" rows="2" aria-label="消息" aria-autocomplete="list" aria-controls="choices" placeholder="描述任务，@ 引用文件，/ 查看命令…"></textarea>
+     <div class="actions">
+      <button id="attach" class="iconBtn" data-icon="clip" title="添加文件"></button>
+      <button id="mention" class="iconBtn" data-icon="at" title="引用工作区文件或目录"></button>
+      <button id="model" class="pill" data-icon="cube" title="选择模型"><span class="cut">模型</span><i data-icon="down"></i></button>
+      <button id="thinking" class="pill" data-icon="bulb" title="推理等级" hidden><span class="cut"></span><i data-icon="down"></i></button>
+      <button id="send" title="发送" data-icon="up" disabled></button>
+     </div>
+    </div>
+    <div class="status">
+     <button id="project" data-icon="folder" title="切换工作区"><span id="path" class="cut">正在连接工作区</span><i data-icon="down"></i></button>
+     <span class="flex"></span><span class="dot"></span><span id="activity">就绪</span><button id="total"></button>
+     <span class="shortcut">Enter 发送 · Shift + Enter 换行</span>
+    </div>
+    <div id="suggestions">
+     <button class="glass chip" data-icon="book" data-task="请阅读这个项目的目录和入口文件，梳理主要模块、运行方式和调用链。">了解项目</button>
+     <button class="glass chip" data-icon="diff" data-task="请检查当前工作区中尚未提交的改动，按严重程度列出问题并标明文件和行号。">审查改动</button>
+     <button class="glass chip" data-icon="flask" data-task="请找到本项目的测试命令并运行测试，汇总结果并分析失败原因。">运行测试</button>
+    </div>
+   </div>
+  </div>
+ </main>
+</div>
+<div class="frost" id="menu" hidden>
+ <div id="menuHead"><span></span><small>↑ ↓ 选择 · Tab 补全 · Esc 关闭</small></div>
+ <div id="choices" role="listbox" aria-label="输入提示"></div>
+</div>
+<dialog class="frost" id="panel" aria-labelledby="panelTitle">
+ <div class="head"><h2 id="panelTitle"></h2><button id="dismiss" class="iconBtn" data-icon="close" title="关闭"></button></div>
+ <div id="panelBody"></div>
+</dialog>
+<script nonce="__WINDOW_KEY__">/* APP_SCRIPT */</script>
+</body>
+</html>

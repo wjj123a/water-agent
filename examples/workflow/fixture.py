@@ -7,8 +7,7 @@ import sys
 from pathlib import Path
 
 from water_agent import ExtensionAPI
-from water_agent.tools.shell import run_shell
-
+from water_agent.coding_agent.tools.shell.runner import run_shell
 
 TOOLS = ["find", "read", "edit", "run_tests"]
 TASK = "修复项目里加法的错误，按 AGENTS.md 要求操作，实际运行测试并汇报结果。"

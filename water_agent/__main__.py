@@ -1,5 +1,4 @@
-from water_agent.cli import main
-
+from water_agent.coding_agent.main import main
 
 if __name__ == "__main__":
     raise SystemExit(main())
