@@ -3,11 +3,10 @@ import asyncio
 import sys
 from functools import partial
 from pathlib import Path
-from uuid import uuid4
 
 from water_agent.app import create_session, run_prompt
 from water_agent.compaction import ContextBudget
-from water_agent.config import load_settings, load_trust_file, resolve_project_trust
+from water_agent.config import load_trust_file, resolve_project_trust
 from water_agent.mcp import load_mcp_config
 from water_agent.modes.interactive import run_interactive
 from water_agent.modes.json_mode import run_json_mode
@@ -16,9 +15,8 @@ from water_agent.modes.rpc_mode import run_rpc_mode
 from water_agent.modes.streaming import write_stdout
 from water_agent.packages import PackageResources, discover_packages, package_specs
 from water_agent.prompt_templates import discover_prompt_templates
-from water_agent.providers.model_registry import parse_models
-from water_agent.providers.clients import known_provider
-from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
+from water_agent.startup import SessionFiles, load_startup
+from water_agent.providers.openai_client import AGNES_TEST_MODEL
 from water_agent.resources import (
     build_system_prompt,
     expand_user_input,
@@ -26,7 +24,7 @@ from water_agent.resources import (
     load_system_prompt_files,
     process_file_arguments,
 )
-from water_agent.session_store import SessionInfo, SessionStore, session_directory
+from water_agent.session_store import SessionInfo, SessionStore
 from water_agent.skills import discover_skills
 from water_agent.themes import Theme, discover_themes, terminal_colors_enabled
 
@@ -280,15 +278,13 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             file_args.append(attachment[1:])
         file_text, images = process_file_arguments(file_args, cwd=cwd)
         user_dir = Path.home() / ".water_agent"
-        session_dir = session_directory(cwd, user_dir, args.session_dir)
-        initial_store = None
+        files = SessionFiles(cwd, user_dir, args.session_dir)
+        selected = None
         if args.resume:
-            selected = select_session(SessionStore.list_sessions(session_dir, cwd=cwd))
+            selected = select_session(SessionStore.list_sessions(files.directory, cwd=cwd))
             if selected is None:
                 return 0
-            initial_store = SessionStore.open_selected(selected, cwd=cwd)
-        elif args.continue_recent:
-            initial_store = SessionStore.open_recent(session_dir, cwd=cwd)
+        initial_store = files.restore(selected, args.continue_recent)
         decisions = load_trust_file(user_dir / "trust.json")
         trusted = resolve_project_trust(cwd, decisions, override=args.trust_override)
         cli = {
@@ -297,13 +293,12 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             ) if getattr(args, k) is not None},
             "retry": {k: v for k, v in (("max_retries", args.max_retries), ("base_delay_ms", args.retry_delay_ms),
                                         ("max_delay_ms", args.max_retry_delay_ms)) if v is not None},
-            "model_name": AGNES_TEST_MODEL if args.agnes and args.model is None else args.model,
-            "base_url": AGNES_CN_BASE_URL if args.agnes else args.base_url,
             "enabled_tools": args.enabled_tools,
             "theme": args.theme,
         }
-        settings = load_settings(cwd, cli, project_trusted=trusted, user_dir=user_dir)
-        models = parse_models(settings.get("models"))
+        startup = load_startup(cwd, user_dir, model=args.model, agnes=args.agnes, base_url=args.base_url,
+                               overrides=cli, project_trusted=trusted)
+        settings, models, model_inputs = startup.settings, startup.models, startup.inputs
         mcp_servers = load_mcp_config(cwd / args.mcp_config.expanduser()) if args.mcp_config else None
         base, append = load_system_prompt_files(
             cwd, user_dir,
@@ -320,6 +315,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         specs = settings.get("packages", []) + package_specs(args.package or [], cwd)
         packages = discover_packages([] if args.no_packages else specs, warn)
         extensions = [*packages.extensions, *(args.extension or [])]
+        model_name = startup.select(initial_store, bool(extensions))
         themes = {}
         theme_name = settings.get("theme", "system")
         if args.interactive:
@@ -345,23 +341,6 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         print(str(error), file=sys.stderr)
         return 1
 
-    model_name = settings.get("model_name")
-    model_inputs = dict(settings.get("model_inputs") or {})
-    if model_name and models is None:
-        # 恢复历史模型后，/model 仍应能切回本次启动的默认模型。
-        model_inputs.setdefault(model_name, ["text"])
-    if initial_store is not None and args.model is None and initial_store.model_name is not None:
-        saved = initial_store.model_name
-        qualified = "::" in saved and (known_provider(saved.partition("::")[0]) or bool(extensions))
-        known = saved in models if models is not None else saved in model_inputs or qualified
-        if not known:
-            print(f"历史模型 {saved} 不在当前候选列表，请用 --model 显式指定模型", file=sys.stderr)
-            return 1
-        model_name = saved
-    if not model_name or not model_name.strip():
-        print("请通过 --model 或 settings.json 中的 model_name 指定模型", file=sys.stderr)
-        return 1
-
     if client_factory is None:
         from openai import AsyncOpenAI
 
@@ -369,10 +348,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
 
     session_header = None
     if args.mode in ("json", "rpc"):
-        session_header = initial_store.header if initial_store is not None else SessionStore.new_header(cwd)
-
-    def new_store() -> SessionStore:
-        return SessionStore.create(session_dir / f"{uuid4().hex}.jsonl", cwd=cwd, header=session_header)
+        session_header = initial_store.header if initial_store is not None else files.header
 
     session_options = {
         "retry": settings.get("retry"),
@@ -380,7 +356,7 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
         "context_budget": context_budget,
         "auto_compact": not args.no_auto_compact,
         "models": models,
-        "store_factory": None if args.no_session else new_store,
+        "store_factory": None if args.no_session else files,
         "initial_store": initial_store,
         "client_factory": client_factory,
         "base_url": settings.get("base_url"),

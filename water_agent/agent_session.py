@@ -1,9 +1,12 @@
 import inspect
 from collections import deque
-from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from water_agent.agent.events import event_scope
 from water_agent.agent.loop import run_agent
@@ -23,7 +26,10 @@ from water_agent.providers.options import ModelOptions, wire_options
 from water_agent.usage import UsageStats
 from water_agent.providers.model_registry import ModelSpec, RegisteredModel, require_image_input
 from water_agent.resources import expand_user_input
-from water_agent.session_store import SessionContext, SessionStore, build_session_context, branch_summary_message
+from water_agent.session_store import (
+    SessionContext, SessionStore, build_session_context, branch_summary_message, page_bounds, validate_session_name,
+)
+from water_agent.startup import SessionFiles
 from water_agent.skills import Skill, format_skills_for_prompt
 
 
@@ -34,6 +40,8 @@ class AgentSession:
         tools,
         *,
         model_name: str | None = None,
+        cwd: str | Path | None = None,
+        available_models: Callable[[], dict[str, ModelSpec]] | None = None,
         credentials: CredentialResolver | None = None,
         retry: RetryPolicy | dict | None = None,
         model_options: ModelOptions | dict | None = None,
@@ -52,6 +60,10 @@ class AgentSession:
     ):
         self.model = model
         self.model_name = model_name
+        self.cwd = Path(cwd or (initial_store.header["cwd"] if initial_store else Path.cwd())).resolve()
+        self._available_models = available_models
+        self._memory_id: str | None = None
+        self.session_name: str | None = None
         self.credentials = credentials
         self.retry = RetryPolicy.parse(retry)
         self.model_options = ModelOptions().merge(model_options)
@@ -82,6 +94,7 @@ class AgentSession:
                 self.prompt_templates.pop(name, None)
         if initial_store is not None:
             self._store = initial_store
+            self.session_name = initial_store.name
             self.usage_stats = initial_store.restore_usage()
             self.messages.extend(build_session_context(initial_store.get_branch()).to_messages())
             self._saved_count = len(self.messages)
@@ -120,6 +133,21 @@ class AgentSession:
         self._steering.clear()
         self._follow_ups.clear()
 
+    def clear_queue(self) -> dict[str, list[str]]:
+        def texts(queue: deque[dict]) -> list[str]:
+            return ["".join(b["text"] for b in m["content"] if b["type"] == "text") for m in queue]
+        pending = {"steering": texts(self._steering), "followUp": texts(self._follow_ups)}
+        self._clear_queues()
+        return pending
+
+    def get_available_models(self) -> list[dict]:
+        if self._available_models is None:
+            return [{"name": self.model_name}] if self.model_name else []
+        catalog = self._available_models()
+        if self.model_spec and self.model_name:
+            catalog.setdefault(self.model_name, self.model_spec)
+        return [{"name": name, **asdict(spec)} for name, spec in catalog.items()]
+
     @property
     def requires_images(self) -> bool:
         return has_images(self.messages)
@@ -152,6 +180,16 @@ class AgentSession:
                 await self.credentials.resolve(target.spec.provider)
         self.set_model(name)
 
+    def _options_for(self, selected: Callable) -> ModelOptions:
+        options = self.model_options
+        if isinstance(selected, RegisteredModel):
+            try:
+                wire_options(selected.spec, options)
+            except ValueError:
+                options = replace(options, thinking=None, thinking_budget=None)
+                wire_options(selected.spec, options)
+        return options
+
     def set_model(self, name: str) -> None:
         if self._running:
             raise RuntimeError("请等待当前回复结束后再切换模型")
@@ -166,13 +204,7 @@ class AgentSession:
 
         selected = self._resolve_model(name, self.requires_images)
         budget = self._budget_for(selected)
-        options = self.model_options
-        if isinstance(selected, RegisteredModel):
-            try:
-                wire_options(selected.spec, options)
-            except ValueError:
-                options = replace(options, thinking=None, thinking_budget=None)
-                wire_options(selected.spec, options)
+        options = self._options_for(selected)
         # 先补写旧模型的消息，再保存新选择。写入失败时仍使用原适配器。
         self._save_pending_messages()
         if self._store is not None:
@@ -204,6 +236,65 @@ class AgentSession:
         """返回已保存的树副本，不触发新建会话文件。"""
         return self._store.get_tree() if self._store is not None else []
 
+    @property
+    def session_id(self) -> str:
+        if self._store is not None:
+            return self._store.header["id"]
+        assert self._memory_id is not None
+        return self._memory_id
+
+    def get_messages(self, *, offset: int = 0, limit: int | None = None) -> list[dict]:
+        return deepcopy(self.messages[page_bounds(offset, limit)])
+
+    def get_entries(self, *, since: str | None = None, limit: int | None = None) -> list[dict]:
+        if self._store is not None:
+            return self._store.get_entries(since=since, limit=limit)
+        page_bounds(0, limit)
+        if since is not None:
+            raise ValueError("since 不是已有的会话节点")
+        return []
+
+    def get_last_assistant_text(self) -> str | None:
+        for message in reversed(self.messages):
+            if message["role"] == "assistant":
+                value = "".join(b["text"] for b in message["content"] if b["type"] == "text")
+                if value.strip() or message.get("stop_reason") == "stop":
+                    return value or None
+        return None
+
+    def get_fork_messages(self) -> list[dict]:
+        return [{"entry_id": row["id"], "text": "".join(
+            block["text"] for block in row["message"]["content"] if block["type"] == "text"
+        )} for row in self.get_entries() if row["type"] == "message" and row["message"]["role"] == "user"]
+
+    def set_session_name(self, name: str) -> None:
+        if self._running:
+            raise RuntimeError("请等待当前任务结束后再命名")
+        name = validate_session_name(name)
+        if self._store is not None:
+            self._store.set_name(name)
+        self.session_name = name
+
+    def get_session_stats(self) -> dict:
+        messages = self._store.get_messages() if self._store else self.messages
+        counts = {role: sum(m["role"] == role for m in messages) for role in ("user", "assistant", "tool_result")}
+        calls = sum(b["type"] == "tool_call" for m in messages for b in m["content"])
+        return {"session_id": self.session_id, "name": self.session_name, "model": self.model_name,
+                "session_file": str(self.session_file) if self.session_file else None,
+                "leaf_id": self.leaf_id, "user_messages": counts["user"], "assistant_messages": counts["assistant"],
+                "tool_calls": calls, "tool_results": counts["tool_result"], "total_messages": sum(counts.values()),
+                "usage": asdict(self.usage_stats)}
+
+    def jsonl_snapshot(self) -> bytes:
+        if self._running:
+            raise RuntimeError("请等待当前任务结束后再导出")
+        if self._store is not None:
+            if not self._store.leaf_id:
+                raise ValueError("空会话没有可恢复的记录")
+            return self._store.snapshot_jsonl()
+        return SessionStore.memory_jsonl(self.cwd, self.session_id, self.session_name, self.model_name,
+                                         self.messages, self.usage_stats)
+
     def _prepare_navigation(self, entry_id: str) -> SessionStore:
         if self._running:
             raise RuntimeError("请等待当前回复结束后再切换分支或复制会话")
@@ -226,13 +317,25 @@ class AgentSession:
     def _activate_history(self, store: SessionStore, messages: list[dict], reason: str) -> None:
         """存储层写入成功后才替换上下文和保存位置。"""
         self._store = store
-        if reason == "fork":
+        self.session_name = store.name
+        if reason in ("fork", "clone"):
             self.usage_stats = store.restore_usage()
         self.messages = messages
         self._saved_count = len(messages)
         self._clear_queues()
-        if self.extensions is not None:
+
+    @contextmanager
+    def _transition(self, reason: str) -> Iterator[None]:
+        """同一工作区内先重启扩展，再提交历史。准备失败时恢复原会话资源。"""
+        if self.extensions is None:
+            yield
+            return
+        try:
             self.extensions.start_session(reason)
+            yield
+        except BaseException:
+            self.extensions.start_session("resume")
+            raise
 
     def _tree_plan(self, store: SessionStore, target: str, summarize: bool) -> tuple[list[dict], dict]:
         ancestor, entries = store.departing_entries(target)
@@ -254,9 +357,11 @@ class AgentSession:
                 estimate = estimate_context_tokens(messages, tool_definitions=self.tool_definitions, model=self.model_spec)
                 if self.context_budget.exceeded(estimate.tokens):
                     raise ContextBudgetExceeded(estimate, self.context_budget, None)
-            store.append_branch_summary(target, summary, files, self.usage_stats)
+            with self._transition("branch"):
+                store.append_branch_summary(target, summary, files, self.usage_stats)
         else:
-            store.branch(target)
+            with self._transition("branch"):
+                store.branch(target)
         self._activate_history(store, messages, "branch")
         return store.leaf_id
 
@@ -302,23 +407,81 @@ class AgentSession:
         """复制到目标消息之前，切换到独立会话并返回新文件路径。"""
         store = self._prepare_navigation(entry_id)
         messages = self._messages_for_path(store.get_branch(entry_id)[:-1])
-        target = store.fork(entry_id, model_name=self.model_name)
+        with self._transition("fork"):
+            target = store.fork(entry_id, model_name=self.model_name)
         self._activate_history(target, messages, "fork")
         return target.path
+
+    def clone(self) -> Path:
+        if self.leaf_id is None:
+            raise ValueError("没有可复制的当前节点")
+        store = self._prepare_navigation(self.leaf_id)
+        assert store.leaf_id is not None
+        messages = self._messages_for_path(store.get_branch())
+        with self._transition("clone"):
+            target = store.fork(store.leaf_id, model_name=self.model_name, include=True)
+        self._activate_history(target, messages, "clone")
+        return target.path
+
+    async def switch_session(self, path: str | Path) -> None:
+        """先完整准备目标会话，不向旧会话写入目标模型或历史。"""
+        if self._running:
+            raise RuntimeError("请等待当前任务结束后再切换会话")
+        if self._store_factory is None and self._store is None:
+            raise RuntimeError("切换会话需要启用持久化")
+        if not isinstance(path, (str, Path)) or not str(path).strip():
+            raise ValueError("请提供有效的会话路径")
+        self._save_pending_messages()
+        target = SessionStore.open_for_workspace(self.cwd / Path(path).expanduser(), cwd=self.cwd)
+        messages = self._initial_messages() + build_session_context(target.get_branch()).to_messages()
+        saved = len(messages)
+        messages.extend(target.recovery_results())
+        name = target.model_name or self.model_name
+        selected = self.model
+        if name and self._resolve_model:
+            selected = self._resolve_model(name, has_images(messages))
+        elif name != self.model_name:
+            raise ValueError("当前会话无法解析目标模型")
+        options = self._options_for(selected)
+        budget = self._budget_for(selected, options)
+        usage = target.restore_usage()
+        self._running = True
+        try:
+            if self.credentials and isinstance(selected, RegisteredModel) and selected.spec.api != "custom":
+                await self.credentials.resolve(selected.spec.provider)
+            if self.extensions:
+                self.extensions.start_session("switch")
+            self.model, self.model_name = selected, name
+            self.model_options, self.context_budget = options, budget
+            self._store, self.session_name = target, target.name
+            self.messages, self._saved_count = messages, saved
+            self.usage_stats = usage
+            self._clear_queues()
+        finally:
+            self._running = False
 
     def reset(self) -> None:
         """开始新对话，保留初始系统提示词和当前模型、工具配置。"""
         if self._running:
             raise RuntimeError("请等待当前回复结束后再新建会话")
 
+        with self._transition("new"):
+            self._reset_history()
+
+    def _reset_history(self) -> None:
         self._clear_queues()
         self.messages = self._initial_messages()
         # 系统提示由应用重建。新会话首次有消息时才创建文件。
         self._store = None
+        if isinstance(self._store_factory, SessionFiles):
+            if self._memory_id is not None:
+                self._store_factory.renew()
+            self._memory_id = self._store_factory.header["id"]
+        else:
+            self._memory_id = uuid4().hex
+        self.session_name = None
         self.usage_stats = UsageStats()
         self._saved_count = len(self.messages)
-        if self.extensions is not None:
-            self.extensions.start_session("new")
 
     def _commit_tool_batch(self, history: list[dict]) -> None:
         """先保留已完成的批次，写盘失败时可按保存位置补写，无需重跑工具。"""
@@ -341,6 +504,8 @@ class AgentSession:
             if self._store_factory is None:
                 return
             self._store = self._store_factory()
+        if self.session_name is not None and self._store.name != self.session_name:
+            self._store.set_name(self.session_name)
 
         # 首轮、/new 和显式 --model 覆盖都等到有新消息时才记录。
         if self.model_name is not None:

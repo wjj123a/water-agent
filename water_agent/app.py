@@ -129,6 +129,8 @@ async def create_session(
         session = AgentSession(
             resolve_model(model_name, needs_images, startup=True),
             tools,
+            cwd=cwd,
+            available_models=lambda: {name: describe(name) for name in (catalog if catalog is not None else candidates)},
             credentials=credentials,
             retry=retry,
             model_options=model_options,

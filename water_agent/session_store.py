@@ -43,6 +43,18 @@ def _validate_model_name(name: object) -> str:
     return name.strip()
 
 
+def validate_session_name(name: object) -> str:
+    if not isinstance(name, str) or not name.strip() or not name.isprintable() or len(name.strip()) > 200:
+        raise ValueError("会话名必须为 1 到 200 个可打印字符")
+    return name.strip()
+
+
+def page_bounds(offset: int, limit: int | None) -> slice:
+    if type(offset) is not int or offset < 0 or (limit is not None and (type(limit) is not int or limit <= 0)):
+        raise ValueError("offset 必须为非负整数，limit 必须为正整数")
+    return slice(offset, None if limit is None else offset + limit)
+
+
 def _decode_record(raw: bytes) -> dict:
     if not raw.endswith(b"\n"):
         raise ValueError("记录缺少行尾换行")
@@ -143,7 +155,7 @@ def _read_preview(file: BinaryIO) -> str | None:
         remaining -= len(raw)
         try:
             row = _decode_record(raw)
-            if row.get("type") == "model_change":
+            if row.get("type") in ("model_change", "session_name"):
                 continue
             if row.get("type") != "message" or "message" not in row:
                 return "（无法预览）"
@@ -200,6 +212,7 @@ class SessionStore:
         self._size = 0
         self._header: dict = {}
         self._model_name: str | None = None
+        self.name: str | None = None
         self.usage_snapshot: dict | None = None
 
     @staticmethod
@@ -245,6 +258,9 @@ class SessionStore:
 
                     if row.get("type") == "model_change":
                         store._model_name = _validate_model_name(row.get("model_name"))
+                        continue
+                    if row.get("type") == "session_name":
+                        store.name = validate_session_name(row.get("name"))
                         continue
                     if row.get("type") == "branch":
                         store._leaf_id = store._checked_target(row.get("target_id"))
@@ -347,6 +363,57 @@ class SessionStore:
     def get_messages(self) -> list[dict]:
         """返回活动路径中完整的原始消息，不合成摘要。"""
         return [deepcopy(row["message"]) for row in self._path_to(self._leaf_id) if row["type"] == "message"]
+
+    def get_entries(self, *, since: str | None = None, limit: int | None = None) -> list[dict]:
+        """按追加顺序返回所有分支的树节点，游标本身不包含在结果中。"""
+        page_bounds(0, limit)
+        if since is not None and (not isinstance(since, str) or since not in self._entries):
+            raise ValueError("since 不是已有的会话节点")
+        entries = []
+        for key, row in self._entries.items():
+            if since is not None:
+                if since == key:
+                    since = None
+                continue
+            entries.append(deepcopy(row))
+            if len(entries) == limit:
+                break
+        return entries
+
+    def set_name(self, name: str) -> None:
+        name = validate_session_name(name)
+        if self.name != name:
+            self._write_row({**_record("session_name"), "name": name})
+            self.name = name
+
+    def snapshot_jsonl(self) -> bytes:
+        if self._path.is_symlink():
+            raise ValueError("会话路径已变化")
+        data = self._path.read_bytes()
+        if len(data) != self._size or _decode_record(data.partition(b"\n")[0] + b"\n") != self._header:
+            raise RuntimeError("会话文件已变化，请重新打开会话")
+        return data
+
+    @classmethod
+    def memory_jsonl(cls, cwd: Path, session_id: str, name: str | None, model: str | None,
+                     messages: list[dict], usage: UsageStats) -> bytes:
+        rows = [{**cls.new_header(cwd), "id": session_id}]
+        if name:
+            rows.append({**_record("session_name"), "name": name})
+        if model:
+            rows.append({**_record("model_change"), "model_name": model})
+        parent = None
+        for message in messages:
+            if message["role"] == "system":
+                continue
+            validate_message(message, allow_system=False)
+            row = {**_record("message"), "parent_id": parent, "message": message}
+            rows.append(row)
+            parent = row["id"]
+        if parent is None:
+            raise ValueError("空会话没有可恢复的记录")
+        rows[-1]["usage_totals"] = asdict(usage)
+        return b"".join(_encode(row) for row in rows)
 
     def _pending_tool_calls(self) -> list[dict]:
         rows = self._path_to(self._leaf_id)
@@ -452,11 +519,11 @@ class SessionStore:
         self._write_row({**_record("model_change"), "model_name": name})
         self._model_name = name
 
-    def fork(self, entry_id: str, *, model_name: str | None = None) -> Self:
-        """将目标节点之前的祖先路径复制到同目录下的新会话。"""
+    def fork(self, entry_id: str, *, model_name: str | None = None, include: bool = False) -> Self:
+        """默认复制所选节点之前的路径。clone 复制到当前叶子，包含叶子本身。"""
         if not isinstance(entry_id, str) or entry_id not in self._entries:
             raise ValueError("复制目标必须是已有的消息节点")
-        rows = self._path_to(self._entries[entry_id]["parent_id"])
+        rows = self._path_to(entry_id if include else self._entries[entry_id]["parent_id"])
         check_tool_pairs([row["message"] for row in rows if row["type"] == "message"])
 
         header = {
@@ -464,16 +531,19 @@ class SessionStore:
             "version": 1,
             "cwd": self._header["cwd"],
             "parent_session_id": self._header["id"],
-            "fork_before_id": entry_id,
+            ("clone_at_id" if include else "fork_before_id"): entry_id,
         }
         target = type(self)(self._path.with_name(f"{header['id']}.jsonl"))
         target._header = header
+        target.name = self.name
         target._model_name = self._model_name if model_name is None else _validate_model_name(model_name)
         # 文件名冲突时直接抛错，清理范围仅限本次成功创建的文件。
         file = target.path.open("xb")
         try:
             with file:
                 file.write(_encode(header))
+                if target.name is not None:
+                    file.write(_encode({**_record("session_name"), "name": target.name}))
                 if target._model_name is not None:
                     file.write(_encode({**_record("model_change"), "model_name": target._model_name}))
                 for row in rows:

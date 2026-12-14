@@ -2,20 +2,21 @@
 
 import asyncio
 import inspect
+import warnings
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal, TypeVar
-from uuid import uuid4
 
 from water_agent.agent.events import notify_observer
 from water_agent.agent.result import AgentResult
 from water_agent.agent_session import AgentSession
+from water_agent.session_export import export_session, WARNING
 from water_agent.app import create_session
 from water_agent.compaction import ContextBudget
-from water_agent.config import load_settings
+from water_agent.startup import SessionFiles, load_startup
 from water_agent.model_requests import RetryPolicy
 from water_agent.providers.options import ModelOptions
 from water_agent.extensions import ExtensionSource
@@ -24,8 +25,6 @@ from water_agent.mcp_context import McpContext
 from water_agent.prompt_templates import PromptTemplate
 from water_agent.providers.auth import CredentialResolver
 from water_agent.providers.model_registry import ModelSpec, require_image_input
-from water_agent.providers.openai_client import AGNES_CN_BASE_URL, AGNES_TEST_MODEL
-from water_agent.session_store import SessionStore, session_directory
 from water_agent.skills import Skill
 
 T = TypeVar("T")
@@ -40,6 +39,7 @@ class Agent:
         self._model_input = model_input
         self._listeners: dict[object, EventHandler] = {}
         self._active: asyncio.Task | None = None
+        self._prompting = False
         self._closed = False
 
     @property
@@ -67,6 +67,95 @@ class Agent:
         if self._closed:
             raise RuntimeError("会话已关闭")
 
+    def _check_idle(self) -> None:
+        self._check_open()
+        if self._active is not None:
+            raise RuntimeError("当前会话正在运行，请等待任务完成或调用 abort()")
+
+    def get_messages(self, *, offset: int = 0, limit: int | None = None) -> list[dict]:
+        self._check_open()
+        return self._session.get_messages(offset=offset, limit=limit)
+
+    def get_tree(self) -> list[dict]:
+        self._check_open()
+        return self._session.get_tree()
+
+    def get_entries(self, *, since: str | None = None, limit: int | None = None) -> list[dict]:
+        self._check_open()
+        return self._session.get_entries(since=since, limit=limit)
+
+    def get_last_assistant_text(self) -> str | None:
+        self._check_open()
+        return self._session.get_last_assistant_text()
+
+    def get_fork_messages(self) -> list[dict]:
+        self._check_open()
+        return self._session.get_fork_messages()
+
+    def get_available_models(self) -> list[dict]:
+        self._check_open()
+        return self._session.get_available_models()
+
+    def get_session_stats(self) -> dict:
+        self._check_open()
+        return self._session.get_session_stats()
+
+    def set_session_name(self, name: str) -> None:
+        self._check_idle()
+        self._session.set_session_name(name)
+
+    def clear_queue(self) -> dict[str, list[str]]:
+        self._check_open()
+        return self._session.clear_queue()
+
+    def _queue(self, text: str, *, follow: bool) -> None:
+        self._check_open()
+        if not self._prompting:
+            raise RuntimeError("仅在提问运行期间接受排队输入")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("消息必须为非空文本")
+        if follow:
+            self._session.follow_up(text)
+        else:
+            self._session.steer(text)
+
+    def steer(self, text: str) -> None:
+        self._queue(text, follow=False)
+
+    def follow_up(self, text: str) -> None:
+        self._queue(text, follow=True)
+
+    async def new_session(self) -> None:
+        self._check_idle()
+        self._session.reset()
+
+    async def switch_session(self, path: str | Path) -> None:
+        await self._run(lambda: self._session.switch_session(path))
+
+    async def branch(self, entry_id: str, *, summarize: bool = False,
+                     custom_instructions: str | None = None) -> str | None:
+        return await self._run(lambda: self._session.navigate_tree(
+            entry_id, summarize=summarize, custom_instructions=custom_instructions,
+        ))
+
+    async def fork(self, entry_id: str) -> Path:
+        self._check_idle()
+        return self._session.fork(entry_id)
+
+    async def clone(self) -> Path:
+        self._check_idle()
+        return self._session.clone()
+
+    async def export_html(self, output_path: str | Path) -> Path:
+        self._check_idle()
+        warnings.warn(WARNING, stacklevel=2)
+        return export_session(self._session, output_path, "html")
+
+    async def export_jsonl(self, output_path: str | Path) -> Path:
+        self._check_idle()
+        warnings.warn(WARNING, stacklevel=2)
+        return export_session(self._session, output_path, "jsonl")
+
     def subscribe(self, handler: EventHandler) -> Callable[[], None]:
         """订阅多个回合的事件，返回可重复调用的退订函数。"""
         self._check_open()
@@ -85,9 +174,7 @@ class Agent:
             notify_observer(handler, deepcopy(event))
 
     async def _run(self, operation: Callable[[], Coroutine[Any, Any, T]]) -> T:
-        self._check_open()
-        if self._active is not None:
-            raise RuntimeError("当前会话正在运行，请等待任务完成或调用 abort()")
+        self._check_idle()
         self._active = asyncio.create_task(operation())
         try:
             return await self._active
@@ -103,9 +190,7 @@ class Agent:
         return self._session.model_options
 
     def set_thinking(self, level: str, budget: int | None = None) -> None:
-        self._check_open()
-        if self._active is not None:
-            raise RuntimeError("当前会话正在运行")
+        self._check_idle()
         self._session.set_thinking(level, budget)
 
     async def prompt(
@@ -122,7 +207,12 @@ class Agent:
             )
             return AgentResult.from_history(history)
 
-        return await self._run(submit)
+        self._check_idle()
+        self._prompting = True
+        try:
+            return await self._run(submit)
+        finally:
+            self._prompting = False
 
     async def set_model(self, name: str) -> None:
         """切换当前会话的模型，失败时保留原选择。"""
@@ -178,53 +268,28 @@ async def create_agent(
     client_factory: Callable[..., Any] | None = None,
 ) -> AsyncIterator[Agent]:
     """创建可复用的异步 Agent。默认保存会话，工作区工具需要显式列出。"""
-    if resume is not None and continue_recent:
-        raise ValueError("resume 和 continue_recent 不能同时使用")
     if not persist and (resume is not None or continue_recent):
         raise ValueError("恢复历史需要启用会话保存")
-    if agnes and base_url is not None:
-        raise ValueError("agnes 和 base_url 不能同时指定")
 
     workspace = Path(cwd or Path.cwd()).expanduser().resolve()
     user_dir = Path.home() / ".water_agent"
-    directory = session_directory(workspace, user_dir, session_dir)
-    initial = None
-    if resume is not None:
-        initial = SessionStore.open_for_workspace(workspace / Path(resume).expanduser(), cwd=workspace)
-    elif continue_recent:
-        initial = SessionStore.open_recent(directory, cwd=workspace)
-
-    # 会话仅记录模型名。即使恢复了模型名，也要沿用调用方选定的服务地址。
-    settings = {}
-    configured = load_settings(workspace, {}, user_dir=user_dir)
-    if model_name is None or (models is None and configured.get("models") is not None):
-        settings = configured
-    options = ModelOptions().merge(configured.get("model_options")).merge(model_options)
+    files = SessionFiles(workspace, user_dir, session_dir)
+    initial = files.restore(resume, continue_recent)
+    startup = load_startup(workspace, user_dir, model=model_name, agnes=agnes, base_url=base_url,
+                           models=models, model_inputs=model_inputs, sdk=True)
+    model_name = startup.select(initial, bool(extensions))
+    settings, models, model_inputs = startup.settings, startup.models, startup.inputs
+    base_url = settings.get("base_url")
+    options = ModelOptions().merge(settings.get("model_options")).merge(model_options)
     if retry is None:
-        retry = configured.get("retry")
+        retry = settings.get("retry")
     elif isinstance(retry, dict):
-        retry = {**(configured.get("retry") or {}), **retry}
-    if agnes:
-        base_url = AGNES_CN_BASE_URL
-    elif base_url is None:
-        base_url = settings.get("base_url")
-    if model_name is None:
-        saved_model = initial.model_name if initial is not None else None
-        model_name = saved_model or (AGNES_TEST_MODEL if agnes else settings.get("model_name"))
-    if model_inputs is None:
-        model_inputs = settings.get("model_inputs")
-    if models is None:
-        models = settings.get("models")
-    if not model_name or not model_name.strip():
-        raise ValueError("请指定 model_name、使用 agnes=True 或配置用户默认模型")
+        retry = {**(settings.get("retry") or {}), **retry}
 
     if client_factory is None:
         from openai import AsyncOpenAI
 
         client_factory = AsyncOpenAI
-
-    def new_store() -> SessionStore:
-        return SessionStore.create(directory / f"{uuid4().hex}.jsonl", cwd=workspace)
 
     async with create_session(
         model_name, client_factory=client_factory, base_url=base_url, cwd=workspace,
@@ -232,7 +297,7 @@ async def create_agent(
         retry=retry, model_options=options,
         enabled_tools=enabled_tools or [], system_prompt=system_prompt,
         tool_execution=tool_execution,
-        store_factory=new_store if persist else None, initial_store=initial,
+        store_factory=files if persist else None, initial_store=initial,
         context_budget=context_budget, model_inputs=model_inputs, models=models,
         skills=skills, prompt_templates=prompt_templates,
         extensions=extensions, mcp_servers=mcp_servers,

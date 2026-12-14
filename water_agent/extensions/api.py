@@ -126,12 +126,17 @@ class ExtensionAPI:
         return {}
 
     def start_session(self, reason: str) -> None:
-        self.end_session(reason)
-        self._session = ExitStack()
-        for handler in tuple(self._handlers.get("session_start", {}).values()):
-            cleanup = handler({"type": "session_start", "reason": reason})
-            if callable(cleanup):
-                self._session.callback(cleanup)
+        # 切换文件时先准备目标资源。任一初始化失败，只释放已准备的部分。
+        if reason != "switch":
+            self.end_session(reason)
+        with ExitStack() as prepared:
+            for handler in tuple(self._handlers.get("session_start", {}).values()):
+                cleanup = handler({"type": "session_start", "reason": reason})
+                if callable(cleanup):
+                    prepared.callback(cleanup)
+            if reason == "switch":
+                self.end_session(reason)
+            self._session = prepared.pop_all()
 
     def end_session(self, reason: str) -> None:
         if self._session is None:

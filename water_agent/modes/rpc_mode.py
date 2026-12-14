@@ -5,11 +5,12 @@ import json
 import sys
 from collections.abc import Awaitable, Callable
 from functools import partial
-from typing import Never
+from typing import Literal, Never
 
 from water_agent.agent_session import AgentSession
 from water_agent.modes.json_mode import JsonEventWriter, run_json_task, write_json_stdout
 from water_agent.modes.print_mode import write_stderr
+from water_agent.session_export import WARNING, export_session
 
 
 async def read_rpc_line() -> bytes | str:
@@ -30,10 +31,98 @@ def _parse_command(line: bytes | str) -> dict:
     if "id" in command and not isinstance(command["id"], str):
         raise ValueError("命令 ID 必须为字符串")
     # JSON 转义可能产生不能写回 UTF-8 的孤立代理码点。
-    for field in ("id", "type", "message", "customInstructions"):
+    for field in ("id", "type", "message", "customInstructions", "since", "entryId", "provider",
+                  "model", "modelId", "sessionPath", "outputPath", "name"):
         if isinstance(command.get(field), str):
             command[field].encode("utf-8")
     return command
+
+
+_QUERIES = {"get_messages", "get_entries", "get_tree", "get_last_assistant_text", "get_available_models",
+            "get_session_stats", "get_fork_messages", "clear_queue"}
+_CONTROLS = {"set_model", "new_session", "switch_session", "branch", "navigate_tree", "fork", "clone",
+             "set_session_name", "export_html", "export_jsonl"}
+
+
+def _text(cmd: dict, key: str) -> str:
+    value = cmd.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} 必须为非空字符串")
+    return value
+
+
+def _query(session: AgentSession, cmd: dict) -> dict:
+    kind = cmd["type"]
+    if kind == "get_messages":
+        return {"messages": session.get_messages(offset=cmd.get("offset", 0), limit=cmd.get("limit"))}
+    if kind == "get_entries":
+        entries = session.get_entries(since=cmd.get("since"), limit=cmd.get("limit"))
+        return {"entries": entries, "leafId": session.leaf_id}
+    if kind == "get_tree":
+        return {"tree": session.get_tree(), "leafId": session.leaf_id}
+    if kind == "get_last_assistant_text":
+        return {"text": session.get_last_assistant_text()}
+    if kind == "get_available_models":
+        return {"models": session.get_available_models()}
+    if kind == "get_session_stats":
+        stats = session.get_session_stats()
+        def camel(key: str) -> str:
+            first, *rest = key.split("_")
+            return first + "".join(part.title() for part in rest)
+        return {camel(key): value for key, value in stats.items()}
+    if kind == "get_fork_messages":
+        return {"messages": [{"entryId": row["entry_id"], "text": row["text"]} for row in session.get_fork_messages()]}
+    if kind == "clear_queue":
+        return session.clear_queue()
+    raise ValueError("未知会话查询")
+
+
+async def _control(session: AgentSession, cmd: dict) -> dict:
+    kind = cmd["type"]
+    extra = {}
+    if kind == "set_model":
+        if "model" in cmd:
+            name = _text(cmd, "model")
+        else:
+            provider, model_id = _text(cmd, "provider"), _text(cmd, "modelId")
+            choices = [m["name"] for m in session.get_available_models()
+                       if m.get("provider") == provider and m.get("model_id") == model_id]
+            if len(choices) > 1:
+                raise ValueError("多个别名匹配，请通过 model 指定名称")
+            name = choices[0] if choices else f"{provider}::{model_id}"
+        await session.switch_model(name)
+        spec = session.model_spec
+        return {"name": session.model_name, "provider": spec.provider if spec else None,
+                "modelId": spec.model_id if spec else session.model_name}
+    if kind == "set_session_name":
+        session.set_session_name(_text(cmd, "name"))
+        return {"name": session.session_name}
+    if kind in ("export_html", "export_jsonl"):
+        fmt: Literal["html", "jsonl"] = "html" if kind == "export_html" else "jsonl"
+        path = export_session(session, _text(cmd, "outputPath"), fmt)
+        return {"path": str(path), "warning": WARNING}
+    if kind == "new_session":
+        session.reset()
+    elif kind == "switch_session":
+        await session.switch_session(_text(cmd, "sessionPath"))
+    elif kind == "clone":
+        session.clone()
+    elif kind == "fork":
+        target = _text(cmd, "entryId")
+        extra["text"] = next((m["text"] for m in session.get_fork_messages() if m["entry_id"] == target), "")
+        session.fork(target)
+    elif kind in ("branch", "navigate_tree"):
+        target = _text(cmd, "entryId")
+        old = session.leaf_id
+        summarize = cmd.get("summarize", False)
+        if type(summarize) is not bool:
+            raise ValueError("summarize 必须为布尔值")
+        focus = _text(cmd, "customInstructions") if "customInstructions" in cmd else None
+        selected = await session.navigate_tree(target, summarize=summarize, custom_instructions=focus)
+        if selected is None and old != target:
+            return {"cancelled": True, "leafId": old}
+    return {**extra, "cancelled": False, "sessionId": session.session_id, "leafId": session.leaf_id,
+            "sessionFile": str(session.session_file) if session.session_file else None}
 
 
 async def run_rpc_mode(
@@ -47,6 +136,11 @@ async def run_rpc_mode(
 ) -> int:
     """串行处理命令，模型请求和手动压缩在独立任务中运行，允许中途取消。"""
     emit = JsonEventWriter(write)
+    original_id = session.session_id
+
+    def current_id() -> str:
+        return session_id if session_id and session.session_id == original_id else session.session_id
+
     active: asyncio.Task[None] | None = None
     operation = ""
     auto_compacting = False
@@ -70,6 +164,19 @@ async def run_rpc_mode(
         elif data is not None:
             record["data"] = data
         emit(record)
+
+    async def control(cmd: dict) -> None:
+        try:
+            result = await _control(session, cmd)
+        except asyncio.CancelledError:
+            respond(cmd, error="会话操作已取消")
+            raise
+        except (ValueError, RuntimeError, OSError) as error:
+            respond(cmd, error=str(error))
+        except Exception as error:
+            respond(cmd, error=f"会话操作失败（{type(error).__name__}）")
+        else:
+            respond(cmd, data=result)
 
     async def prompt(message: str) -> None:
         submit = partial(session.prompt, message, stream_text=stream)
@@ -109,9 +216,30 @@ async def run_rpc_mode(
                 continue
 
             kind = cmd.get("type")
-            if kind == "get_state":
+            if not isinstance(kind, str):
+                respond(cmd, error="未知命令或缺少 type")
+            elif kind in _QUERIES:
+                try:
+                    data = _query(session, cmd)
+                    if kind == "get_session_stats":
+                        data["sessionId"] = current_id()
+                    respond(cmd, data=data)
+                except RecursionError:
+                    respond(cmd, error="会话树过深，请通过 get_entries 增量读取")
+                except (ValueError, RuntimeError, OSError) as error:
+                    respond(cmd, error=str(error))
+            elif kind in _CONTROLS:
+                if active is not None:
+                    respond(cmd, error="请等待当前任务完成或先发送 abort")
+                else:
+                    operation = kind
+                    active = asyncio.create_task(control(cmd))
+                    await asyncio.sleep(0)
+            elif kind == "get_state":
                 respond(cmd, data={
-                    "model": session.model_name, "sessionId": session_id, "leafId": session.leaf_id,
+                    "model": session.model_name, "sessionId": current_id(), "leafId": session.leaf_id,
+                    "sessionName": session.session_name,
+                    "sessionFile": str(session.session_file) if session.session_file else None,
                     "messageCount": len(session.messages),
                     "isStreaming": active is not None and operation == "prompt",
                     "isCompacting": auto_compacting or (active is not None and operation == "compact"),
