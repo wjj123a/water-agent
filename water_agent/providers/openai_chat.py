@@ -1,5 +1,29 @@
 import json
+import math
 from collections.abc import Callable
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("工具参数中的数字必须有限")
+    return number
+
+
+def _decode_tool_call(call_id: str, name: str, raw_arguments: str | None, *, truncated: bool) -> dict:
+    """仅在调用拼接完成后解析。错误标记用于区分坏参数和合法的空对象。"""
+    call = {"type": "tool_call", "id": call_id, "name": name, "arguments": {}}
+    if truncated:
+        return call
+    try:
+        arguments = json.loads(raw_arguments or "", parse_constant=_finite_float, parse_float=_finite_float)
+    except (ValueError, TypeError, RecursionError):
+        arguments = None
+    if isinstance(arguments, dict):
+        call["arguments"] = arguments
+    else:
+        call["arguments_error"] = "工具参数必须是有效的 JSON 对象，请重新生成完整参数。"
+    return call
 
 
 def build_model_error(error, text="", usage=None):
@@ -59,16 +83,9 @@ class OpenAIChatModel:
         if choice.message.content:
             content.append({"type": "text", "text": choice.message.content})
         for call in choice.message.tool_calls or []:
-            arguments = (
-                {} if stop_reason == "length"
-                else json.loads(call.function.arguments)
-            )
-            content.append({
-                "type": "tool_call",
-                "id": call.id,
-                "name": call.function.name,
-                "arguments": arguments,
-            })
+            content.append(_decode_tool_call(
+                call.id, call.function.name, call.function.arguments, truncated=stop_reason == "length",
+            ))
 
         return build_assistant_message(content, stop_reason, getattr(response, "usage", None))
 
@@ -112,21 +129,23 @@ async def collect_text_stream(response, *, on_text_delta: Callable[[str], None] 
                     }
                 if call.function is None:
                     continue
+                data = tool_calls_buffer[index]
                 if call.function.name:
-                    tool_calls_buffer[index]["name"] = call.function.name
-                if call.function.arguments:
-                    tool_calls_buffer[index]["arguments"] += call.function.arguments
+                    data["name"] = call.function.name
+                fragment = call.function.arguments
+                if fragment is not None and data["arguments"] is not None:
+                    # 非字符串片段使整次调用无效，不能跳过它再把前后片段拼成可执行参数。
+                    if isinstance(fragment, str):
+                        data["arguments"] += fragment
+                    else:
+                        data["arguments"] = None
 
     content: list[dict] = [{"type": "text", "text": "".join(parts)}] if parts else []
     for idx in sorted(tool_calls_buffer.keys()):
         data = tool_calls_buffer[idx]
-        arguments = {} if finish_reason == "length" else json.loads(data["arguments"])
-        content.append({
-            "type": "tool_call",
-            "id": data["id"],
-            "name": data["name"],
-            "arguments": arguments,
-        })
+        content.append(_decode_tool_call(
+            data["id"], data["name"], data["arguments"], truncated=finish_reason == "length",
+        ))
     stop_reason = "tool_use" if finish_reason == "tool_calls" else finish_reason
     return build_assistant_message(content, stop_reason, usage)
 

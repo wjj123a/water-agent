@@ -2,6 +2,7 @@ import asyncio
 import copy
 from collections.abc import Awaitable, Callable
 
+from water_agent.agent.messages import interrupted_tool_result, iter_replay
 from water_agent.compaction import ContextBudget, ContextBudgetExceeded, estimate_context_tokens, is_context_overflow
 from water_agent.extensions import ExtensionAPI
 from water_agent.extensions.api import validate_text_result
@@ -26,6 +27,8 @@ async def execute_tool_call(
     tool = tools.get(name)
     if truncated:
         content = [{"type": "text", "text": "模型输出被截断，请重新生成完整的工具参数。"}]
+    elif "arguments_error" in call:
+        content = [{"type": "text", "text": call["arguments_error"]}]
     elif tool is None:
         content = [{"type": "text", "text": f"工具{name}未注册"}]
     else:
@@ -59,6 +62,46 @@ async def execute_tool_call(
     if on_event is not None:
         on_event({"type": "tool_execution_end", **identity, "is_error": is_error})
     return {"role": "tool_result", **identity, "content": content, "is_error": is_error}
+
+
+async def _execute_tool_batch(
+    calls: list[dict],
+    execute: Callable[[dict], Awaitable[dict]],
+    commit: Callable[[list[dict]], None],
+    *,
+    parallel: bool,
+) -> None:
+    """按原下标收集回执。只有当前批次已有真实结果时，取消才需要补齐其余调用。"""
+    started: set[int] = set()
+    completed: dict[int, dict] = {}
+
+    async def run_one(index: int) -> None:
+        started.add(index)
+        completed[index] = await execute(calls[index])
+
+    tasks: list[asyncio.Task[None]] = []
+    try:
+        if parallel:
+            tasks = [asyncio.create_task(run_one(i)) for i in range(len(calls))]
+            await asyncio.gather(*tasks)
+        else:
+            for i in range(len(calls)):
+                await run_one(i)
+    except asyncio.CancelledError:
+        # 单个子任务取消时，gather 不会停止同批工具。外层取消时则可能已有工具在异步清理。
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            if not task.cancelling():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if completed:
+            commit([
+                completed[i] if i in completed else interrupted_tool_result(call, skipped=i not in started)
+                for i, call in enumerate(calls)
+            ])
+        raise
+    commit([completed[i] for i in range(len(calls))])
 
 
 async def _request_reply(
@@ -109,7 +152,8 @@ async def run_agent(
     extensions: ExtensionAPI | None = None,
     on_tool_batch_completed: Callable[[list[dict]], None] | None = None,
 ):
-    history = copy.deepcopy(messages)
+    # 独立调用 run_agent 时也可能传入上一次返回的失败回复。
+    history = copy.deepcopy([message for _, message in iter_replay(messages)])
     definitions_by_name = {
         definition["name"]: definition
         for definition in (tool_definitions or [])
@@ -165,16 +209,15 @@ async def run_agent(
                     call, tools, definitions_by_name, on_event=on_event, truncated=truncated, extensions=extensions,
                 )
 
-            if truncated or tool_execution == "sequential":
-                results = [await execute(call) for call in calls]
-            elif tool_execution == "parallel":
-                results = await asyncio.gather(*(execute(call) for call in calls))
-            else:
+            def commit(results: list[dict]) -> None:
+                history.extend(results)
+                if on_tool_batch_completed is not None:
+                    # 后续追加的引导输入不能进入本次快照。
+                    on_tool_batch_completed(history.copy())
+
+            if not truncated and tool_execution not in ("sequential", "parallel"):
                 raise ValueError(f"未知的工具执行方式：{tool_execution}")
-            history.extend(results)
-            if on_tool_batch_completed is not None:
-                # 先交付已配对的整批消息。后续追加的引导输入不能进入本次快照。
-                on_tool_batch_completed(history.copy())
+            await _execute_tool_batch(calls, execute, commit, parallel=not truncated and tool_execution == "parallel")
 
         # 记录已完成的边界，下一条尚未发送的排队消息不能作为历史保存。
         completed_count = len(history)

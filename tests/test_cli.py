@@ -1151,7 +1151,7 @@ class CliInteractiveTests(unittest.TestCase):
         self.assertEqual(self.stdout.getvalue(), "你：Agent：你好！\n你：")
         self.assertEqual(self.create.await_args.kwargs["stream_options"], {"include_usage": True})
 
-    def test_interrupted_stream_keeps_partial_text_and_accepts_follow_up(self):
+    def test_interrupted_stream_displays_partial_text_without_replaying_it(self):
         async def interrupted():
             yield stream_chunk("未完成")
             raise ConnectionError("连接断开")
@@ -1160,9 +1160,10 @@ class CliInteractiveTests(unittest.TestCase):
         status = self.invoke("开始\n重试\n/exit\n", "--model", "demo", "--no-tools")
         self.assertEqual(status, 0)
         self.assertEqual(self.stdout.getvalue(), "你：Agent：未完成\n错误：连接断开\n你：Agent：已恢复\n你：")
-        self.assertEqual(self.create.await_args.kwargs["messages"][-2], {
-            "role": "assistant", "content": "未完成",
-        })
+        self.assertEqual(self.create.await_args.kwargs["messages"], [
+            {"role": "user", "content": "开始"},
+            {"role": "user", "content": "重试"},
+        ])
         self.factory.return_value.close.assert_awaited_once()
 
     def test_single_prompt_stream_has_no_prefix_or_duplicate_output(self):

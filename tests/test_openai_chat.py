@@ -1,11 +1,16 @@
 import asyncio
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from water_agent.agent.loop import run_agent
+from water_agent.agent_session import AgentSession
+from water_agent.extensions import ExtensionAPI
 from water_agent.providers.openai_chat import OpenAIChatModel
+from water_agent.session_store import SessionStore
 
 
 ADD_DEFINITION = {
@@ -52,6 +57,119 @@ def tool_chunk(index, arguments=None, *, call_id=None, name=None):
 async def stream_chunks(*chunks):
     for chunk in chunks:
         yield chunk
+
+
+def read_call(call_id, arguments):
+    return SimpleNamespace(id=call_id, function=SimpleNamespace(name="read", arguments=arguments))
+
+
+class ToolArgumentDecodingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mixed_batch_reports_error_and_allows_correction_in_both_modes(self):
+        for streamed in (False, True):
+            with self.subTest(streamed=streamed), TemporaryDirectory() as directory:
+                path = Path(directory) / "session.jsonl"
+                if streamed:
+                    client, create = make_client(
+                        stream_chunks(
+                            tool_chunk(0, '{"private":', call_id="bad", name="read"),
+                            tool_chunk(1, '{"path":', call_id="ok", name="read"),
+                            tool_chunk(0, '"raw-fragment"'),
+                            tool_chunk(1, '"a.txt"}'),
+                            text_chunk(finish_reason="tool_calls"),
+                        ),
+                        stream_chunks(tool_chunk(0, '{}', call_id="retry", name="read"),
+                                      text_chunk(finish_reason="tool_calls")),
+                        stream_chunks(text_chunk("完成", "stop")),
+                    )
+                else:
+                    client, create = make_client(
+                        completion(None, "tool_calls", [
+                            read_call("bad", '{"private":"raw-fragment"'), read_call("ok", '{"path":"a.txt"}'),
+                        ]),
+                        completion(None, "tool_calls", [read_call("retry", '{}')]),
+                        completion("完成", "stop"),
+                    )
+                read = AsyncMock(return_value=[{"type": "text", "text": "已读取"}])
+                events, calls, results = [], [], []
+                api = ExtensionAPI(Path(directory))
+                api.on("tool_call", calls.append)
+                api.on("tool_result", results.append)
+                session = AgentSession(
+                    OpenAIChatModel(client, "test-model"), {"read": read}, extensions=api,
+                    initial_store=SessionStore.create(path, cwd=Path(directory)),
+                )
+
+                history = await session.prompt("读取", on_event=events.append, stream_text=streamed)
+
+                self.assertEqual([entry.kwargs for entry in read.await_args_list], [{"path": "a.txt"}, {}])
+                self.assertEqual([event["tool_call_id"] for event in calls], ["ok", "retry"])
+                ends = [e for e in events if e["type"] == "tool_execution_end"]
+                for observed in (ends, results):
+                    self.assertEqual([(e["tool_call_id"], e["is_error"]) for e in observed],
+                                     [("bad", True), ("ok", False), ("retry", False)])
+                _, assistant, error, success, retry, corrected, final = history
+                self.assertEqual(assistant["stop_reason"], "tool_use")
+                bad, good = assistant["content"]
+                self.assertEqual(bad["arguments"], {})
+                self.assertIn("JSON", bad["arguments_error"])
+                self.assertEqual(good["arguments"], {"path": "a.txt"})
+                self.assertTrue(error["is_error"])
+                self.assertFalse(success["is_error"])
+                self.assertNotIn("arguments_error", retry["content"][0])
+                self.assertFalse(corrected["is_error"])
+                self.assertEqual(final["content"][0]["text"], "完成")
+                request = create.await_args_list[1].kwargs["messages"]
+                self.assertEqual(request[1]["tool_calls"][0], {
+                    "id": "bad", "type": "function", "function": {"name": "read", "arguments": "{}"},
+                })
+                self.assertEqual(request[2:], [
+                    {"role": "tool", "tool_call_id": "bad", "content": bad["arguments_error"]},
+                    {"role": "tool", "tool_call_id": "ok", "content": "已读取"},
+                ])
+                self.assertNotIn("raw-fragment", path.read_text(encoding="utf-8"))
+                restored = AgentSession(session.model, {}, initial_store=SessionStore.open(path))
+                self.assertEqual(restored.messages, history)
+
+    async def test_invalid_arguments_never_become_executable_defaults(self):
+        for raw in (None, "", "  ", '{"path":', "null", "[]", '"text"', '{"n":NaN}', '{"n":1e999}'):
+            with self.subTest(raw=raw):
+                client, _ = make_client(completion(None, "tool_calls", [read_call("bad", raw)]),
+                                        completion("请重试", "stop"))
+                read = AsyncMock()
+                history = await run_agent([], OpenAIChatModel(client, "test-model"), {"read": read})
+                read.assert_not_awaited()
+                self.assertEqual(history[1]["tool_call_id"], "bad")
+                self.assertTrue(history[1]["is_error"])
+                self.assertIn("JSON", history[1]["content"][0]["text"])
+
+    async def test_invalid_stream_fragment_cannot_be_skipped_to_form_valid_arguments(self):
+        client, _ = make_client(stream_chunks(
+            tool_chunk(0, "{", call_id="bad", name="read"),
+            tool_chunk(0, {"path": "unexpected"}),
+            tool_chunk(0, "}"),
+            tool_chunk(1, "{}", call_id="ok", name="read"),
+            text_chunk(finish_reason="tool_calls"),
+        ), stream_chunks(text_chunk("完成", "stop")))
+        read = AsyncMock(return_value=[{"type": "text", "text": "已读取"}])
+        history = await run_agent([], OpenAIChatModel(client, "test-model", stream=True),
+                                  {"read": read}, tool_execution="parallel")
+        read.assert_awaited_once_with()
+        self.assertEqual([(r["tool_call_id"], r["is_error"]) for r in history[1:3]],
+                         [("bad", True), ("ok", False)])
+
+    async def test_nonstream_length_skips_even_valid_calls_in_same_batch(self):
+        client, _ = make_client(
+            completion(None, "length", [read_call("ok", "{}"), read_call("cut", '{"path":')]),
+            completion("请重试", "stop"),
+        )
+        read = AsyncMock()
+        history = await run_agent([], OpenAIChatModel(client, "test-model"), {"read": read})
+        read.assert_not_awaited()
+        for block in history[0]["content"]:
+            self.assertNotIn("arguments_error", block)
+        for result in history[1:3]:
+            self.assertTrue(result["is_error"])
+            self.assertIn("截断", result["content"][0]["text"])
 
 
 class OpenAIChatModelTests(unittest.IsolatedAsyncioTestCase):

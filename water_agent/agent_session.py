@@ -3,8 +3,10 @@ import inspect
 from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Literal
 
 from water_agent.agent.loop import run_agent
+from water_agent.agent.messages import is_failed_reply
 from water_agent.agent.result import AgentResult
 from water_agent.compaction import (
     ContextBudget, ContextBudgetExceeded, estimate_context_tokens, generate_summary, prepare_compaction,
@@ -27,6 +29,7 @@ class AgentSession:
         resolve_model: Callable[[str, bool], Callable[..., Awaitable[dict]]] | None = None,
         system_prompt: str | None = None,
         tool_definitions: list[dict] | None = None,
+        tool_execution: Literal["sequential", "parallel"] = "sequential",
         store_factory: Callable[[], SessionStore] | None = None,
         initial_store: SessionStore | None = None,
         context_budget: ContextBudget | None = None,
@@ -40,6 +43,7 @@ class AgentSession:
         self._resolve_model = resolve_model
         self.tools = tools
         self.tool_definitions = tool_definitions
+        self.tool_execution = tool_execution
         self.context_budget = context_budget
         self.mcp = mcp
         self.skills = dict(skills or {})
@@ -212,6 +216,14 @@ class AgentSession:
         self._save_pending_messages()
 
     def _save_pending_messages(self) -> None:
+        """先补写，再移除不应重放的末尾回复。失败时保留待写消息和保存位置。"""
+        self._append_pending_messages()
+        if self.messages and is_failed_reply(self.messages[-1]):
+            # 当次调用方仍需看到原回复，不能原地 pop。
+            self.messages = self.messages[:-1]
+            self._saved_count = min(self._saved_count, len(self.messages))
+
+    def _append_pending_messages(self) -> None:
         """从第一条尚未成功写入的消息开始，写入失败时保留进度。"""
         if self._saved_count == len(self.messages):
             return
@@ -262,8 +274,9 @@ class AgentSession:
         if not rows or rows[-1]["type"] == "compaction":
             return None
         context = build_session_context(rows)
+        entries = context.replay_entries()
         messages = self._initial_messages()
-        messages.extend(entry["message"] for entry in context.entries)
+        messages.extend(entry["message"] for entry in entries)
         plan = prepare_compaction(
             messages, keep_recent_tokens=keep_recent_tokens,
             previous_summary=context.summary, tool_definitions=self.tool_definitions,
@@ -271,7 +284,7 @@ class AgentSession:
         if plan is None:
             return None
 
-        kept = context.entries[-len(plan.kept_messages):]
+        kept = entries[-len(plan.kept_messages):]
         budget = self.context_budget
         if pending is not None and budget is not None:
             # 即使无摘要也放不下时，跳过无效的模型调用。
@@ -382,10 +395,11 @@ class AgentSession:
             inputs = await mcp.expand(text) if mcp is not None else [self._user_message(text, images)]
             # 如果上一次写入失败，先补齐历史，避免重跑模型和工具。
             self._save_pending_messages()
-            self.messages = await run_agent(
+            history = await run_agent(
                 [*self.messages, *inputs],
                 self.model,
                 self.tools,
+                tool_execution=self.tool_execution,
                 tool_definitions=self.tool_definitions,
                 on_event=on_event,
                 stream_text=stream_text,
@@ -396,10 +410,11 @@ class AgentSession:
                 extensions=api,
                 on_tool_batch_completed=self._commit_tool_batch,
             )
+            self.messages = history
             self._save_pending_messages()
             if api is not None:
-                end_event = AgentResult.from_history(self.messages).end_event()
-            return self.messages
+                end_event = AgentResult.from_history(history).end_event()
+            return history
         except asyncio.CancelledError:
             end_event["stop_reason"] = "aborted"
             raise

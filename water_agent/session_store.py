@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import BinaryIO, Self
 from uuid import uuid4
 
-from water_agent.agent.messages import check_tool_pairs, pending_tool_calls
+from water_agent.agent.messages import check_tool_pairs, interrupted_tool_result, iter_replay, pending_tool_calls
 
 
 def session_directory(cwd: Path, user_dir: Path, override: str | Path | None) -> Path:
@@ -102,6 +102,11 @@ class SessionContext:
                 entries.append({**row, "message": message})
         return cls(summary, entries)
 
+    def replay_entries(self) -> list[dict]:
+        """按原记录下标取出模型可见条目，保留压缩切点对应的真实 ID。"""
+        messages = (row["message"] for row in self.entries)
+        return [self.entries[index] for index, _ in iter_replay(messages)]
+
     def to_messages(self) -> list[dict]:
         messages = []
         if self.summary is not None:
@@ -109,7 +114,7 @@ class SessionContext:
                 "role": "user",
                 "content": [{"type": "text", "text": f"以下是先前对话的历史摘要，仅供参考。\n\n{self.summary}"}],
             })
-        messages.extend(deepcopy(row["message"]) for row in self.entries)
+        messages.extend(deepcopy(row["message"]) for row in self.replay_entries())
         return messages
 
 
@@ -346,17 +351,7 @@ class SessionStore:
 
     def recovery_results(self) -> list[dict]:
         """给中断的尾部生成可追溯的未知结果。读取本身不写盘，也不执行工具。"""
-        return [
-            {
-                "role": "tool_result",
-                "tool_call_id": call["id"],
-                "tool_name": call["name"],
-                "content": [{"type": "text", "text": "上次会话中断，工具执行结果未知。请先核实实际状态，不要自动重试。"}],
-                "is_error": True,
-                "is_synthetic": True,
-            }
-            for call in self._pending_tool_calls()
-        ]
+        return [interrupted_tool_result(call) for call in self._pending_tool_calls()]
 
     def _check_compaction(self, row: dict) -> None:
         summary = row.get("summary")
