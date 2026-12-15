@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from scripts.build_windows import package
+from scripts.build_windows import bundle_packages, package
 from scripts.windows.launcher import main
 
 
@@ -57,3 +57,13 @@ class PortableTests(unittest.TestCase):
         (self.folder / "_internal/water_agent/coding_agent/modes/gui/static/index.html").unlink()
         with self.assertRaises(ValueError):
             package(self.folder, self.root / "dist")
+
+    def test_bundled_packages_are_available_but_have_no_project_settings(self):
+        bundle_packages(self.folder)
+        archive = package(self.folder, self.root / "dist")
+        with ZipFile(archive) as z:
+            base = "WaterAgent/_internal/bundled-packs/"
+            for name in ("ecommerce", "study"):
+                self.assertIn(base + name + "/water-package.json", z.namelist())
+            self.assertIn(base + "ecommerce/extensions/shop.py", z.namelist())
+            self.assertFalse(any(".water_agent" in path for path in z.namelist()))

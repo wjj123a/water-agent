@@ -5,6 +5,7 @@ import io
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -76,7 +77,25 @@ def notices(folder: Path) -> None:
     (dest / "python.txt").write_bytes((Path(sys.base_prefix) / "LICENSE.txt").read_bytes())
 
 
-def build() -> None:
+def bundle_packages(folder: Path) -> None:
+    """只复制随应用提供的可选示例，不带项目设置、用户数据或缓存。"""
+    samples = {
+        ROOT / "packages/ecommerce": ("extensions/shop.py", "prompts/shop-report.md",
+                                      "skills/shop-analysis/SKILL.md", "data/daily.csv", "data/products.csv"),
+        ROOT / "examples/package_demo/study": ("extensions/lesson.py", "prompts/teach.md",
+                                              "skills/trace-code/SKILL.md", "themes/ocean.json"),
+    }
+    for root, files in samples.items():
+        for name in ("water-package.json", *files):
+            source = root / name
+            if not source.is_file() or source.resolve() != source:
+                raise ValueError(f"Invalid sample resource: {source}")
+            target = folder / "_internal/bundled-packs" / root.name / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+
+
+def build(output: Path | None = None) -> None:
     if sys.platform != "win32" or platform.machine().upper() != "AMD64" or sys.maxsize <= 2**32:
         raise SystemExit("Build on Windows x64 with 64-bit Python")
     version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
@@ -99,10 +118,11 @@ def build() -> None:
                if not name.upper().endswith(("_KEY", "_TOKEN", "_PASSWORD", "_SECRET"))}
         subprocess.run(args, cwd=stage, env=env, check=True)
         folder = stage / "out" / APP
+        bundle_packages(folder)
         notices(folder)
         guide = (ROOT / "scripts/windows/README.txt").read_text(encoding="utf-8")
         (folder / "README.txt").write_text(guide.replace("{version}", version), encoding="utf-8-sig")
-        print(package(folder, ROOT / "dist" / f"v{version}"))
+        print(package(folder, output or ROOT / "dist" / f"v{version}"))
 
 
 if __name__ == "__main__":

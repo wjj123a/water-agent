@@ -4,6 +4,7 @@ import asyncio
 import sys
 from dataclasses import dataclass, field
 
+from ..resources.package_selection import PackageSelection
 from ..resources.packages import PackageResources
 from ..resources.themes import Theme
 from ..session.session import AgentSession
@@ -21,6 +22,7 @@ class Resources:
     warnings: list[str]
     compaction: dict = field(default_factory=dict)
     explicit_model: bool = False
+    package_selection: PackageSelection | None = None
 
 
 class SessionOwner:

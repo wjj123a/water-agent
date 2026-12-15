@@ -31,7 +31,11 @@ def load_extensions(api: ExtensionAPI, sources: list[ExtensionSource]) -> None:
                 raise ValueError(f"无法加载扩展 {path}，{error}") from error
         if not callable(register) or inspect.iscoroutinefunction(register):
             raise ValueError(f"扩展 {label} 需要同步入口 register(api)")
+        previous = api.source
         try:
+            api.source = None if callable(source) else path
             register(api)
         except Exception as error:
             raise ValueError(f"扩展 {label} 注册失败，{error}") from error
+        finally:
+            api.source = previous

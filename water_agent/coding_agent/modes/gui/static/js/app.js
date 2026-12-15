@@ -2,6 +2,7 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const glyphs = {
+ package:"M3 7l9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5V13",
  at:"M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M16 8v6a2.5 2.5 0 0 0 5 0v-2a9 9 0 1 0-4 7.5",
  more:"M5 12h.2m6.8 0h.2m6.8 0h.2M5 11v2m7-2v2m7-2v2",
  pin:"M9 4h6v4l3 5v1H6v-1l3-5zM12 14v7",
@@ -105,7 +106,7 @@ function clearProviderKey(){
 }
 function closePanel(){clearProviderKey();if(panel.open)panel.close()}
 panel.onclose=()=>{if(!panel.open)clearProviderKey()};
-panel.onclick=e=>{if(e.target===panel){
+panel.onclick=e=>{if(e.target===panel&&!$("dismiss").disabled){
  const r=panel.getBoundingClientRect();
  if(e.clientX<r.left||e.clientY<r.top||e.clientX>r.right||e.clientY>r.bottom)closePanel();
 }};
@@ -113,7 +114,7 @@ $("dismiss").onclick=closePanel;
 function show(title,source){
  hideMenu();
  closePanel();
- panel.classList.remove("modelDialog");
+ panel.classList.remove("modelDialog","packageDialog");
  content.replaceChildren();
  $("panelTitle").textContent=title;
  panel.showModal();
@@ -209,7 +210,7 @@ function renderFiles(){
  }
 }
 function controls(){
- for(const id of ["attach","mention","model","thinking","new","title","tree","settings","refresh"]){
+ for(const id of ["attach","mention","model","thinking","new","title","tree","settings","refresh","packages"]){
   $(id).disabled=busy||pending;
  }
  for(const id of ["workspace","project","addPlace"])$(id).disabled=pending;
@@ -240,6 +241,7 @@ function display(next){
  const switched=state?.id!==next.id||state?.workspaceId!==next.workspaceId;
  if(switched&&state)drafts.set(draftKey(state),prompt.value);
  state=next;theme();applyPreferences();
+ packageBadge();
  $("live").replaceChildren();
  $("main").classList.toggle("empty",!state.messages.length);
  $("history").replaceChildren(...state.messages.map(message));
@@ -311,6 +313,7 @@ function choose(title,source,items,selected,select){
 }
 /* models */
 /* providers */
+/* packages */
 function editTitle(){
  show("会话信息",$("title"));
  const name=node("input"), tags=node("input");
@@ -359,6 +362,7 @@ const commands={
  "/compact":["压缩预览与保留量",()=>settings("压缩")],"/name":["会话信息",editTitle],
  "/workspace":["切换或添加工作区",workspacePicker],"/clone":["复制当前会话",()=>act("clone")],
  "/providers":["管理自定义模型提供商",()=>settings("提供商")],
+ "/packages":["资源包管理中心",packageCenter],
  "/fork":["选择分支起点",tree],"/thinking":["模型和推理等级",()=>settings("模型")],
  "/tools":["查看工具和项目资源",()=>settings("工作区")],"/theme":["选择主题",()=>settings()],
  "/help":["快捷键",()=>settings("快捷键")],

@@ -14,9 +14,18 @@ GUI 需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/mic
 
 同一用户的桌面版和命令行版共享 `%USERPROFILE%\.water_agent` 下的配置与会话。Windows 的自定义提供商密钥使用 DPAPI 保护。请勿分享整个用户数据目录。升级时关闭旧版，将新版解压到新目录即可。
 
-## 可选资源包
+## 资源包管理中心（开发版）
 
-[电商经营分析示例](packages/ecommerce/README.md) 包含模拟店铺、六个只读工具、周报模板和经营诊断技能。切换到 `packages/ecommerce/demo` 工作区，确认代码可信后在 **设置 → 工作区** 中选择 **仅本次信任**，发送 `/shop 7` 即可离线查看经营概览。其他工作区默认不加载此包。
+点击顶栏的资源包按钮、进入 **设置 → 工作区 → 资源包管理中心**，或在输入框中发送 `/packages`。已发布的 v0.1.0 尚无管理中心，可按[原有工作区方式](packages/ecommerce/README.md)加载本地包。
+
+1. 选择包名预览功能。开发版源码和 Windows 构建提供「电商经营分析」与「Python 学习助手」两个可选示例。
+2. 点击「仅使用此包」切换，或用开关组合多个包。确认来源和目录后点「信任并应用」。应用完成后，顶栏和详情显示实际加载的包、工具及命令。带「填入」的命令可以放到空白输入框，由你决定是否发送。
+3. 选择「不使用资源包」并应用可停用所有包。「跟随配置」恢复用户、可信项目和启动参数中的包设置。GUI 的选择单独保存在 `~/.water_agent/gui-packages/`，每个工作区独立，不修改原 settings.json 或 CLI 配置。启动时使用 `--no-packages` 优先级最高。
+4. 「添加本地包」登记已解压的目录，不复制文件。停用后可将手动添加的目录从列表移除，保留原文件。扩展代码会在本机执行，工具白名单不能隔离 Python 代码。请只启用可信来源的包。停用包不删除历史对话，不影响独立配置的工具、技能或 MCP 连接。
+
+启用[电商经营分析](packages/ecommerce/README.md)后，输入 `/shop 7` 可离线查看模拟经营概览。若希望只开放六个只读查询工具，请使用 `packages/ecommerce/demo` 工作区并信任其项目设置。在普通项目中勾选该包会保留原有工作区工具。
+
+本地包支持 `extensions/`、`skills/`、`prompts/`、`themes/`。可参照 [water-package.json](packages/ecommerce/water-package.json) 在根目录附加名称、简介和功能说明，供启用前预览。清单只提供描述，不执行注册、不授予权限。启用后以实际注册和当前工具权限为准。
 
 ## 从源码运行
 

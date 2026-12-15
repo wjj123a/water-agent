@@ -22,6 +22,7 @@ from water_agent.coding_agent.modes.print_mode import run_print_mode
 from water_agent.coding_agent.modes.rpc_mode import run_rpc_mode
 from water_agent.coding_agent.modes.streaming import write_stdout
 from water_agent.coding_agent.resources.loader import expand_user_input
+from water_agent.coding_agent.resources.package_selection import PackageProfile, PackageSelection
 from water_agent.coding_agent.resources.packages import discover_packages, package_specs
 from water_agent.coding_agent.resources.prompt_templates import discover_prompt_templates
 from water_agent.coding_agent.resources.skills import discover_skills
@@ -181,7 +182,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             client_factory = AsyncOpenAI
 
         def prepare(trusted: bool, overrides: dict, *, cwd: Path = cwd, files: SessionFiles = files,
-                    initial_store: SessionStore | None = initial_store, original: bool = True) -> Resources:
+                    initial_store: SessionStore | None = initial_store, original: bool = True,
+                    package_profile: PackageProfile | None = None) -> Resources:
             startup = load_startup(cwd, user_dir, model=args.model, agnes=args.agnes, base_url=args.base_url,
                                    overrides=merge_settings(cli, {}, overrides), project_trusted=trusted)
             settings, models, model_inputs = startup.settings, startup.models, startup.inputs
@@ -200,6 +202,10 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             warn = warnings.append
 
             specs = settings.get("packages", []) + (package_specs(args.package or [], cwd) if original else [])
+            selection = None
+            if args.gui:
+                selection = PackageSelection.prepare(user_dir, cwd, specs, args.no_packages, package_profile)
+                specs = selection.specs()
             packages = discover_packages([] if args.no_packages else specs, warn)
             extensions = [*packages.extensions, *((args.extension or []) if original else [])]
             if args.gui and not settings.get("model_name"):
@@ -257,7 +263,8 @@ def main(argv: list[str] | None = None, *, client_factory=None) -> int:
             if args.model_input is not None:
                 model_inputs[model_name] = args.model_input.split(",")
             return Resources(model_name, model_inputs, options, packages, themes, theme_name, warnings,
-                             settings.get("compaction", {}), explicit_model=args.model is not None)
+                             settings.get("compaction", {}), explicit_model=args.model is not None,
+                             package_selection=selection)
 
         resources = prepare(trusted, {})
         for warning in resources.warnings:

@@ -1,0 +1,15 @@
+{
+  "name": "电商经营分析",
+  "description": "查询模拟店铺的销售、库存、退款和广告表现，生成经营周报。内置 14 天样例数据，不连接真实店铺。",
+  "commands": { "shop": "离线查看经营概览，例如 /shop 7" },
+  "skills": { "shop-analysis": "诊断销售波动、库存风险、退款和广告表现" },
+  "prompts": { "shop-report": "请模型生成近七天的中文经营周报" },
+  "tools": {
+    "shop_overview": "查看成交额、订单量、净销售额和环比",
+    "shop_sales_trend": "按日查看销售趋势",
+    "shop_products": "比较各 SKU 的成交额变化",
+    "shop_inventory": "根据日均销量估算可售天数",
+    "shop_refunds": "统计退款金额与退款率",
+    "shop_ads": "分析广告花费与广告回报"
+  }
+}

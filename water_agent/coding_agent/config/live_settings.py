@@ -6,6 +6,7 @@ from pathlib import Path
 from water_agent.ai.options import ModelOptions
 
 from ..core.runtime import Resources, SessionOwner
+from ..resources.package_selection import PackageProfile
 from ..session.session import AgentSession
 from .settings import load_settings_file, merge_settings, validate_compaction
 from .storage import save_json
@@ -18,16 +19,29 @@ class TrustRevoked(RuntimeError):
 
 class LiveSettings:
     def __init__(self, cwd: Path, user_dir: Path, trusted: bool, resources: Resources,
-                 prepare: Callable[[bool, dict], Resources]):
+                 prepare: Callable[..., Resources]):
         self.cwd, self.user_dir, self.trusted = cwd, user_dir, trusted
         self.resources = resources
         self.prepare = prepare
         self.overrides: dict = {}
+        self.package_warning = ""
         self.owner = SessionOwner()
         self.session: AgentSession
 
     async def __aenter__(self) -> "LiveSettings":
-        self.session = await self.owner.open(self.resources)
+        try:
+            self.session = await self.owner.open(self.resources)
+        except (ValueError, RuntimeError, OSError):
+            # 手动启用的外部扩展可能在应用关闭期间被替换或损坏。
+            # 暂时停用后再打开，用户仍然可以进入管理中心修复选择。
+            selection = self.resources.package_selection
+            if not selection or not selection.profile.selected or not self.resources.packages.active:
+                raise
+            fallback = PackageProfile(selection.profile.local, ())
+            self.resources = self.prepare(self.trusted, {}, package_profile=fallback)
+            self.owner = SessionOwner()
+            self.session = await self.owner.open(self.resources)
+            self.package_warning = "上次选择的资源包未能载入，已临时停用。请重新选择或应用当前设置。"
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -66,13 +80,20 @@ class LiveSettings:
             raise
         self.resources.compaction = effective
 
-    async def apply(self, command: str) -> str:
+    async def apply(self, command: str, *, package_profile: PackageProfile | None = None) -> str:
         action, *args = command.split()
         trusted, overrides = self.trusted, self.overrides.copy()
         destination = None
         data: dict = {}
         message = "已重新加载设置和资源。"
-        if action == "/trust":
+        if package_profile is not None:
+            selection = self.resources.package_selection
+            if command != "/reload" or not selection or selection.locked:
+                raise ValueError("当前会话无法切换资源包")
+            destination = selection.file
+            data = package_profile.data()
+            message = "已更新当前工作区的资源包"
+        elif action == "/trust":
             path = self.user_dir / "trust.json"
             if not args:
                 saved = resolve_project_trust(self.cwd, load_trust_file(path))
@@ -117,7 +138,15 @@ class LiveSettings:
             destination = None
         owner = SessionOwner()
         try:
-            candidate = self.prepare(trusted, overrides)
+            if package_profile is not None:
+                candidate = self.prepare(trusted, overrides, package_profile=package_profile)
+                if package_profile.selected is not None and candidate.packages.active != list(package_profile.selected):
+                    raise ValueError("资源包目录或配置已变化，请重新加载后再选择")
+                if candidate.theme not in candidate.themes and candidate.theme in self.resources.themes:
+                    overrides["theme"] = "system"
+                    candidate = self.prepare(trusted, overrides, package_profile=package_profile)
+            else:
+                candidate = self.prepare(trusted, overrides)
             if action == "/trust" and not trusted and candidate.theme not in candidate.themes:
                 overrides.pop("theme", None)
                 candidate = self.prepare(trusted, overrides)
@@ -136,6 +165,7 @@ class LiveSettings:
             raise
         old = self.owner
         self.owner, self.session, self.resources = owner, session, candidate
+        self.package_warning = ""
         self.trusted, self.overrides = trusted, overrides
         try:
             await old.close()

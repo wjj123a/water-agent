@@ -19,7 +19,7 @@ def page(token: str = "") -> str:
     html = html.replace("/* APP_STYLE */", style)
     root = root / "js"
     script = (root / "app.js").read_text(encoding="utf-8")
-    for module in ("editor", "preferences", "models", "providers"):
+    for module in ("editor", "preferences", "models", "providers", "packages"):
         script = script.replace(f"/* {module} */", (root / f"{module}.js").read_text(encoding="utf-8"))
     return html.replace("/* APP_SCRIPT */", script).replace("__WINDOW_KEY__", token or secrets.token_hex(24))
 
@@ -53,16 +53,24 @@ class Bridge:
         async with self._lock:
             if data.get("workspaceId", hub.active) != hub.active:
                 raise RuntimeError("工作区已切换，请重新操作")
-            if kind in ("pick", "workspace"):
+            if kind in ("pick", "workspace", "package_pick"):
                 from webview import FileDialog
 
-                folder = kind == "workspace"
+                folder = kind != "pick"
+                if kind == "package_pick" and hub.current.busy:
+                    raise RuntimeError("请先停止当前任务")
                 paths = await asyncio.to_thread(
                     self._window.create_file_dialog, FileDialog.FOLDER if folder else FileDialog.OPEN,
                     directory=str(hub.current.live.cwd), allow_multiple=not folder,
                 )
                 if not paths:
                     return {"cancelled": True}
+                if kind == "package_pick":
+                    selection = hub.current.live.resources.package_selection
+                    if not selection:
+                        raise ValueError("当前工作区无法管理资源包")
+                    selection.add(Path(paths[0]))
+                    return await hub.current.command({"type": "package_list"})
                 if not folder:
                     if hub.current.busy:
                         raise RuntimeError("请等待当前任务结束再添加附件")

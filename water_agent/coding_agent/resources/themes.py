@@ -4,7 +4,7 @@ import json
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -12,6 +12,7 @@ from pathlib import Path
 class Theme:
     name: str
     colors: dict[str, str]
+    path: Path | None = field(default=None, compare=False)
 
     def paint(self, role: str, text: str) -> str:
         color = self.colors.get(role)
@@ -48,7 +49,7 @@ def _read_theme(path: Path) -> Theme:
     for role, color in colors.items():
         if role not in _DARK.colors or not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
             raise ValueError(f"无效颜色 {role}，请使用支持的角色和 #RRGGBB")
-    return Theme(name, colors)
+    return Theme(name, colors, path)
 
 
 def discover_themes(directories: list[Path], warn: Callable[[str], None]) -> dict[str, Theme]:

@@ -133,6 +133,9 @@ function modelSettings(){
 }
 function workspaceSettings(){
  content.append(node("p","",state.cwd));
+ const manage=button("资源包管理中心",packageCenter,"option","package");
+ manage.append(node("small","cut",(state.activePackages||[]).join("、")||"未加载"));
+ content.append(manage);
  stat("项目资源",state.trusted?"已信任":"未信任");
  content.append(node("p","","信任后会加载项目设置、技能和扩展代码。工作区工具权限由启动参数控制。"));
  const trust=node("div","row");

@@ -33,6 +33,9 @@ class ExtensionAPI:
         self.cwd = cwd
         self.tools: dict[str, tuple[dict, Tool]] = {}
         self.sequential_tools: set[str] = set()
+        self.source: Path | None = None
+        self.origins: dict[tuple[str, str], Path] = {}
+        self.hook_sources: dict[object, tuple[str, Path]] = {}
         self.validators: dict[str, Callable[[object], dict]] = {}
         self.commands: dict[str, Command] = {}
         self.providers: dict[str, Provider] = {}
@@ -54,6 +57,8 @@ class ExtensionAPI:
         if execution_mode not in ("parallel", "sequential"):
             raise ValueError(f"{name} 的 execution_mode 必须是 parallel 或 sequential")
         self.tools[name] = deepcopy(definition), execute
+        if self.source is not None:
+            self.origins["tools", name] = self.source
         if execution_mode == "sequential":
             self.sequential_tools.add(name)
         if validator is not None:
@@ -64,12 +69,16 @@ class ExtensionAPI:
         if is_reserved_command(name):
             raise ValueError(f"不能覆盖内置命令 /{name}")
         self.commands[name] = handler
+        if self.source is not None:
+            self.origins["commands", name] = self.source
 
     def register_provider(self, name: str, factory: Provider) -> None:
         _check_registration(name, factory, self.providers)
         if name == "openai":
             raise ValueError("不能覆盖内置提供方 openai")
         self.providers[name] = factory
+        if self.source is not None:
+            self.origins["providers", name] = self.source
 
     def on(self, event: str, handler: Handler) -> Callable[[], None]:
         if not callable(handler) or inspect.iscoroutinefunction(handler):
@@ -77,9 +86,12 @@ class ExtensionAPI:
         handlers = self._handlers.setdefault(event, {})
         key = object()
         handlers[key] = handler
+        if self.source is not None:
+            self.hook_sources[key] = (event, self.source)
 
         def unsubscribe() -> None:
             handlers.pop(key, None)
+            self.hook_sources.pop(key, None)
 
         return unsubscribe
 
@@ -150,6 +162,8 @@ class ExtensionAPI:
                 self.end_session("close")
         finally:
             self._handlers.clear()
+            self.origins.clear()
+            self.hook_sources.clear()
             self.commands.clear()
             self.tools.clear()
             self.sequential_tools.clear()

@@ -161,6 +161,71 @@ header .slash{font-size:14px;color:var(--hint);opacity:.6}
 #title{font-weight:600}
 #title .icon,#workspace .icon{width:15px;color:var(--muted)}
 #workspace{color:var(--muted);font-weight:400}
+#packages{max-width:200px;font-size:13px;font-weight:500;color:var(--body);height:34px;padding:0 12px;gap:8px;background:var(--wash);border-radius:20px;margin-right:8px}
+#packages .icon{width:16px;height:16px;flex:none}
+#packages.loaded{background:var(--hover);color:var(--accent)}
+#panel.packageDialog{width:min(808px,calc(100% - 32px));max-height:92dvh;animation:focusIn .16s ease-out}
+.packBar,.packFooter,.packTitle,.packFeature,.packRow,.packModes{display:flex;align-items:center;gap:8px;min-width:0}
+.packBar{margin:0 0 16px}
+.packBar p{margin:4px 0 0;color:var(--muted)}
+.packBar .chip{flex:none;color:var(--accent)}
+.packGrid{display:grid;grid-template-columns:244px minmax(0,1fr);border-block:1px solid var(--line);height:clamp(220px,50dvh,496px)}
+.packList,.packDetail{min-width:0;position:relative;overflow:auto;overscroll-behavior:contain;padding:16px 16px 16px 0}
+.packList{border-right:1px solid var(--line)}
+.packDetail{padding:20px 4px 20px 24px}
+.packModes{padding:4px;gap:4px;background:var(--wash);border-radius:16px;margin-bottom:12px}
+.packModes button{flex:1;height:32px;font-size:12px;font-weight:500}
+.packModes .on{background:var(--solid);color:var(--accent);box-shadow:var(--shadow)}
+.packRow{padding:0 12px;gap:4px;border-radius:16px;margin:4px 0}
+.packRow.focused{background:var(--hover);color:var(--accent)}
+.packView{flex:1;min-height:64px;justify-content:flex-start;text-align:left}
+.packView:hover:not(:disabled){background:none}
+.packView .cut,.packFooter small,.packFeature small{display:block}
+.packCenter small,.packPath,.packCenter p.packHint{font-size:12px;color:var(--muted);font-weight:400;line-height:1.6;overflow-wrap:anywhere}
+.packTitle strong,.packName{overflow-wrap:anywhere}
+.packTitle strong{font-size:17px}
+.packTitle .chip{height:28px;color:var(--accent);font-size:12px;padding:0 8px;gap:4px;background:var(--hover)}
+.packTitle .chip .icon{width:14px}
+.packJump{display:flex;flex-wrap:wrap;gap:4px;margin-top:12px}
+.packJump button{color:var(--body);font-size:12px;min-height:28px;border-radius:8px;padding:0 8px;background:var(--wash)}
+.packJump button:hover{color:var(--accent);background:var(--hover)}
+.packTitle>.icon{color:var(--accent);width:22px;height:22px}
+.packTitle .packActive{color:var(--good)}
+.packPath,.packFeature{user-select:text}
+.packToggle{flex:none;width:36px;height:20px;border-radius:16px;padding:2px;background:var(--hint)}
+.packToggle:hover:not(:disabled){background:var(--muted)}
+.packToggle:before{content:"";display:block;width:16px;height:16px;background:white;border-radius:50%;transform:translateX(-8px);transition:transform .15s}
+.packToggle[aria-checked=true]{background:var(--accent)}
+.packToggle[aria-checked=true]:before{transform:translateX(8px)}
+.packFeature{padding:8px 0;border-top:1px solid var(--line)}
+.packFeature .chip{background:var(--wash);color:var(--accent);height:32px;padding:0 12px}
+.packFeature .packRestricted{color:var(--bad)}
+.packName{font-size:14px;font-weight:600}
+.packNotice:not(:empty){padding-top:12px;overflow-wrap:anywhere;max-height:92px;overflow:auto;font-size:13px;user-select:text}
+.packFooter{padding-top:16px}
+.packFooter .chip,.packFooter .primary{flex:none}
+@media(max-width:940px){#packages{max-width:144px;padding:0 8px;gap:4px;margin-right:0}#title,#workspace{max-width:24%}}
+@media(max-width:680px){
+ #packages{max-width:132px}
+ #packages i{display:none}
+ #panel.packageDialog{padding:16px}
+ .packageDialog .head{margin-bottom:8px}
+ .packBar{margin-bottom:8px}
+ .packBar p{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+ .packGrid{display:grid;grid-template-columns:100%;grid-template-rows:minmax(96px,min(26dvh,176px)) 1fr;height:calc(92dvh - 244px);min-height:224px}
+ .packList{border:none;border-bottom:1px solid var(--line);padding:4px 0}
+ .packDetail{padding:12px 0;min-height:0}
+ .packTitle strong{font-size:15px}
+ .packTitle .chip .icon{display:none}
+ .packModes{margin-bottom:4px}
+ .packView{min-height:52px}
+ .packFooter{padding-top:12px}
+ .packFooter .packHint{font-size:12px}
+ .packFooter .chip{padding:0 4px}
+ .packFooter .primary{padding:0 12px}
+ .packFooter small{display:block}
+}
+@media(max-width:460px){#packages{max-width:108px;font-size:12px}#packages .icon{width:14px}}
 #tools{display:flex;gap:4px;align-items:center;margin-left:auto}
 #tools .sep{height:16px;width:1px;background:var(--line);margin:0 4px}
 #open,#veil{display:none}

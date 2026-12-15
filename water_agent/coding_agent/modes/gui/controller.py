@@ -8,7 +8,7 @@ from water_agent.coding_agent.config.live_settings import LiveSettings
 from water_agent.coding_agent.context.attachments import FileContext, process_file_arguments
 from water_agent.coding_agent.mcp.context import MCP_COMMANDS
 from water_agent.coding_agent.models.preferences import ModelChoices
-from water_agent.coding_agent.modes.gui import mentions
+from water_agent.coding_agent.modes.gui import mentions, packages
 from water_agent.coding_agent.modes.gui.presentation import history, transcript
 from water_agent.coding_agent.session.store import SessionStore, validate_session_name, validate_tags
 from water_agent.coding_agent.session.tree import build_tree_rows
@@ -174,6 +174,7 @@ class Desktop:
             "model": session.model_name, "models": [m["name"] for m in picker["items"]], "modelPicker": picker,
             "thinking": session.model_options.thinking, "levels": list(model.thinking_levels) if model else [],
             "tools": list(session.tools), "theme": self.live.resources.theme,
+            "activePackages": packages.active_names(self.live),
             "commands": self._commands(), "attachments": self._chips(self.files),
             "options": {"temperature": options.temperature, "max_output_tokens": options.max_output_tokens,
                         "top_p": options.top_p},
@@ -195,6 +196,7 @@ class Desktop:
     async def _initialize(self) -> None:
         if not self._initialized:
             self.notice = await self.choices.new(startup=True)
+            self.notice = getattr(self.live, "package_warning", "") or self.notice
             self._initialized = True
 
     async def command(self, data: dict, *, active_models: set[str] | None = None) -> dict:
@@ -242,6 +244,19 @@ class Desktop:
             return {"items": await asyncio.to_thread(mentions.search, session.cwd, query)}
         if self.busy:
             raise RuntimeError("请先停止当前任务")
+        if kind == "package_list":
+            return packages.catalog(self.live)
+        if kind in ("package_apply", "package_forget"):
+            selection = self.live.resources.package_selection
+            if not selection or (kind == "package_apply" and "selected" not in data):
+                raise ValueError("无效的资源包选择")
+            active = self.live.resources.packages.active
+            if kind == "package_forget":
+                selection.forget(Path(required(data, "path")), active)
+                return packages.catalog(self.live)
+            profile = selection.choose(data["selected"], data.get("confirmed"), active)
+            self.notice = await self.live.apply("/reload", package_profile=profile)
+            return await self.state()
         if kind == "prompt":
             text = required(data, "text")
             keys = data.get("files", [])
