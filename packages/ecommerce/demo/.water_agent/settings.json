@@ -1,0 +1,13 @@
+{
+  "packages": [
+    {"source": "../..", "enabled": true}
+  ],
+  "enabled_tools": [
+    "shop_overview",
+    "shop_sales_trend",
+    "shop_products",
+    "shop_inventory",
+    "shop_refunds",
+    "shop_ads"
+  ]
+}

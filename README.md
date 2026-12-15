@@ -14,6 +14,10 @@ GUI 需要 [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/mic
 
 同一用户的桌面版和命令行版共享 `%USERPROFILE%\.water_agent` 下的配置与会话。Windows 的自定义提供商密钥使用 DPAPI 保护。请勿分享整个用户数据目录。升级时关闭旧版，将新版解压到新目录即可。
 
+## 可选资源包
+
+[电商经营分析示例](packages/ecommerce/README.md) 包含模拟店铺、六个只读工具、周报模板和经营诊断技能。切换到 `packages/ecommerce/demo` 工作区，确认代码可信后在 **设置 → 工作区** 中选择 **仅本次信任**，发送 `/shop 7` 即可离线查看经营概览。其他工作区默认不加载此包。
+
 ## 从源码运行
 
 安装 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)，在仓库根目录运行
